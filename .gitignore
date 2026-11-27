@@ -1,0 +1,29 @@
+# Build output
+/src/bin/
+/src/build/
+bin/
+build/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Secrets & local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+token*.txt
+
+# Runtime data
+*.log
+*.db
+*.db-*
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
