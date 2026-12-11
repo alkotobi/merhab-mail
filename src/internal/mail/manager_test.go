@@ -19,9 +19,27 @@ import (
 type managerSource struct {
 	*fakeSource
 	mailbox string
+	factory *managerFactory
 }
 
 func (s *managerSource) Mailbox() string { return s.mailbox }
+
+func (s *managerSource) SelectMailbox(_ context.Context, name string) error {
+	s.mailbox = name
+	s.factory.mu.Lock()
+	headers, ok := s.factory.headers[name]
+	fail := s.factory.fail[name]
+	s.factory.mu.Unlock()
+	if fail != nil {
+		return fail
+	}
+	if ok {
+		s.fakeSource.headers = headers
+	} else {
+		s.fakeSource.headers = nil
+	}
+	return nil
+}
 
 type managerFactory struct {
 	mu             sync.Mutex
@@ -56,7 +74,7 @@ func (f *managerFactory) source(_ context.Context, _ registry.Account, mailbox s
 		base.headers = headers
 	}
 	f.sources = append(f.sources, base)
-	return &managerSource{fakeSource: base, mailbox: mailbox}, nil
+	return &managerSource{fakeSource: base, mailbox: mailbox, factory: f}, nil
 }
 
 func managerHeaders(prefix string) []imapclient.Header {
@@ -140,6 +158,23 @@ func recordManagerEvents(m *Manager) *[]managerEvent {
 		mu.Unlock()
 	})
 	return events
+}
+
+func TestManagerReusesAccountSourceAcrossFolders(t *testing.T) {
+	ctx := context.Background()
+	m, _, _, factory := setupManager(t)
+	if _, err := m.Refresh(ctx, FolderKey{Mailbox: "INBOX"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Refresh(ctx, FolderKey{Mailbox: "Archive"}); err != nil {
+		t.Fatal(err)
+	}
+	factory.mu.Lock()
+	sources := len(factory.sources)
+	factory.mu.Unlock()
+	if sources != 1 {
+		t.Fatalf("opened %d sources, want 1 shared account source", sources)
+	}
 }
 
 func TestManagerCreateFolder(t *testing.T) {
@@ -293,6 +328,9 @@ func TestManagerRefreshUpdatesSyncStateAndEvents(t *testing.T) {
 	if folder.LastSyncedAt <= 0 || folder.UIDCount != 3 || folder.UIDValidity != 1 {
 		t.Fatalf("folder sync state = %+v", folder)
 	}
+	if folder.FetchedCount != 3 {
+		t.Fatalf("folder fetched count = %d, want 3", folder.FetchedCount)
+	}
 	if folder.LastError != "" {
 		t.Fatalf("folder last error = %q", folder.LastError)
 	}
@@ -330,6 +368,9 @@ func TestManagerRefreshUpdatesSyncStateAndEvents(t *testing.T) {
 	if !firstStatus.Syncing || lastStatus.Syncing {
 		t.Fatalf("syncing flags = %v/%v", firstStatus.Syncing, lastStatus.Syncing)
 	}
+	if lastStatus.RemoteCount != 3 || lastStatus.FetchedCount != 3 || !lastStatus.Complete {
+		t.Fatalf("folder counts = remote %d fetched %d complete %v", lastStatus.RemoteCount, lastStatus.FetchedCount, lastStatus.Complete)
+	}
 	if changedProps == nil {
 		t.Fatal("missing mail.changed event")
 	}
@@ -349,6 +390,30 @@ func TestManagerRefreshUpdatesSyncStateAndEvents(t *testing.T) {
 	}
 	if errorCount != 0 {
 		t.Fatalf("unexpected error events = %d", errorCount)
+	}
+}
+
+func TestManagerFetchAllPersistsCompleteState(t *testing.T) {
+	m, reg, account, _ := setupManager(t)
+	ctx := context.Background()
+	if err := m.FetchAll(ctx, FolderKey{}); err != nil {
+		t.Fatal(err)
+	}
+	folder, err := reg.GetFolder(ctx, account.ID, "INBOX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if folder.LastSyncedAt <= 0 || folder.UIDCount != 3 || folder.FetchedCount != 3 || folder.LastError != "" {
+		t.Fatalf("folder sync state = %+v", folder)
+	}
+	folders, err := m.Folders(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range folders {
+		if status.Mailbox == "INBOX" && !status.Complete {
+			t.Fatalf("inbox not complete: %+v", status)
+		}
 	}
 }
 
@@ -410,7 +475,7 @@ func TestManagerBlacklistAddReloadsAllRuntimes(t *testing.T) {
 	}
 }
 
-func TestManagerLoadKeepsFolderWithSourceError(t *testing.T) {
+func TestManagerLoadDefersSourceErrors(t *testing.T) {
 	reg := newManagerRegistry(t)
 	addManagerAccount(t, reg, "alpha", "Alpha")
 	factory := newManagerFactory()
@@ -431,18 +496,12 @@ func TestManagerLoadKeepsFolderWithSourceError(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, folder := range folders {
-		if folder.Mailbox == "Archive" {
-			if !strings.Contains(folder.Error, "dial failed") {
-				t.Fatalf("archive error = %q", folder.Error)
-			}
-			continue
-		}
 		if folder.Error != "" {
-			t.Fatalf("unexpected inbox error = %q", folder.Error)
+			t.Fatalf("unexpected %s load error = %q", folder.Mailbox, folder.Error)
 		}
 	}
-	if _, err := m.List(context.Background(), FolderKey{Mailbox: "Archive"}); err == nil {
-		t.Fatal("expected error listing folder with failed source")
+	if _, err := m.Refresh(context.Background(), FolderKey{Mailbox: "Archive"}); err == nil || !strings.Contains(err.Error(), "dial failed") {
+		t.Fatalf("archive refresh error = %v", err)
 	}
 	if messages, err := m.List(context.Background(), FolderKey{}); err != nil || len(messages) != 0 {
 		t.Fatalf("inbox list = %d, err = %v", len(messages), err)

@@ -6,15 +6,24 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"merhabmail/internal/cli"
 	"merhabmail/internal/opencode"
+	"merhabmail/internal/registry"
 )
 
 type Emit func(event string, props any)
+
+// Store supplies the durable, user-approved memories and custom tools that are
+// injected into every prompt. It is implemented by *registry.DB.
+type Store interface {
+	EffectiveMemories(ctx context.Context, accountID, folder string) ([]registry.Memory, error)
+	CustomTools(ctx context.Context) ([]registry.CustomTool, error)
+}
 
 type Agent struct {
 	ctx       context.Context
@@ -25,6 +34,7 @@ type Agent struct {
 	bin       string
 	mailCLI   string
 	useServer bool
+	store     Store
 
 	mu        sync.Mutex
 	sessionID string
@@ -32,6 +42,7 @@ type Agent struct {
 	done      chan struct{}
 	roles     map[string]string
 	texts     map[string]string
+	omitKey   string
 }
 
 func New(ctx context.Context, bin, dir, model string, emit Emit) *Agent {
@@ -55,6 +66,14 @@ func New(ctx context.Context, bin, dir, model string, emit Emit) *Agent {
 		roles:   map[string]string{},
 		texts:   map[string]string{},
 	}
+}
+
+// SetStore attaches the durable memory and custom-tool source used to build the
+// per-turn prompt. Passing nil disables the memory/tool sections.
+func (a *Agent) SetStore(store Store) {
+	a.mu.Lock()
+	a.store = store
+	a.mu.Unlock()
 }
 
 func (a *Agent) Start(ctx context.Context) error {
@@ -92,7 +111,7 @@ func (a *Agent) Send(ctx context.Context, text string, snapshot map[string]any) 
 	if text == "" {
 		return "", fmt.Errorf("message is empty")
 	}
-	system := a.instructions(snapshot)
+	system := a.instructions(ctx, snapshot)
 	done := make(chan struct{})
 	a.mu.Lock()
 	if a.busy {
@@ -310,32 +329,71 @@ func (a *Agent) onEvent(ev opencode.SSEEvent) {
 		if json.Unmarshal(ev.Properties, &ask) != nil || ask.ID == "" || ask.SessionID == "" {
 			return
 		}
-		go func() {
-			ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
-			defer cancel()
-			if err := a.srv.ReplyPermission(ctx, ask.SessionID, ask.ID, "once"); err != nil {
-				log.Printf("mailgui: auto-approve %s: %v", ask.ID, err)
-			}
-		}()
+		if !a.current(ask.SessionID) {
+			return
+		}
+		a.emit("agent.permission", map[string]any{
+			"id":         ask.ID,
+			"session_id": ask.SessionID,
+			"permission": ask.Permission,
+			"patterns":   ask.Patterns,
+			"metadata":   ask.Metadata,
+			"always":     ask.Always,
+		})
 	case "question.asked":
 		var ask opencode.QuestionAsk
 		if json.Unmarshal(ev.Properties, &ask) != nil || ask.ID == "" {
 			return
 		}
-		answers := make([][]string, 0, len(ask.Questions))
-		for _, q := range ask.Questions {
-			if len(q.Options) > 0 {
-				answers = append(answers, []string{q.Options[0].Label})
-			} else {
-				answers = append(answers, nil)
-			}
+		if !a.current(ask.SessionID) {
+			return
 		}
-		go func() {
-			ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
-			defer cancel()
-			_ = a.srv.ReplyQuestion(ctx, ask.ID, answers)
-		}()
+		a.emit("agent.question", map[string]any{
+			"id":         ask.ID,
+			"session_id": ask.SessionID,
+			"questions":  ask.Questions,
+		})
 	}
+}
+
+// AnswerQuestion replies to a pending question with one set of selected option
+// labels per question, in order.
+func (a *Agent) AnswerQuestion(ctx context.Context, questionID string, answers [][]string) error {
+	questionID = strings.TrimSpace(questionID)
+	if questionID == "" {
+		return fmt.Errorf("question id is empty")
+	}
+	if !a.useServer {
+		return fmt.Errorf("questions are unavailable in CLI mode")
+	}
+	return a.srv.ReplyQuestion(ctx, questionID, answers)
+}
+
+// RejectQuestion dismisses a pending question request.
+func (a *Agent) RejectQuestion(ctx context.Context, questionID string) error {
+	questionID = strings.TrimSpace(questionID)
+	if questionID == "" {
+		return fmt.Errorf("question id is empty")
+	}
+	if !a.useServer {
+		return fmt.Errorf("questions are unavailable in CLI mode")
+	}
+	return a.srv.RejectQuestion(ctx, questionID)
+}
+
+// ReplyPermission answers a pending permission with "once", "always" or
+// "reject".
+func (a *Agent) ReplyPermission(ctx context.Context, sessionID, permissionID, response string) error {
+	response = strings.TrimSpace(response)
+	switch response {
+	case "once", "always", "reject":
+	default:
+		return fmt.Errorf("invalid permission response %q", response)
+	}
+	if !a.useServer {
+		return fmt.Errorf("permission requests are unavailable in CLI mode")
+	}
+	return a.srv.ReplyPermission(ctx, sessionID, permissionID, response)
 }
 
 func (a *Agent) current(sessionID string) bool {
@@ -347,7 +405,7 @@ func (a *Agent) current(sessionID string) bool {
 	return a.sessionID == "" || a.sessionID == sessionID
 }
 
-func (a *Agent) instructions(snapshot map[string]any) string {
+func (a *Agent) instructions(ctx context.Context, snapshot map[string]any) string {
 	contextJSON := "{}"
 	if data, err := json.Marshal(snapshot); err == nil {
 		contextJSON = string(data)
@@ -355,12 +413,137 @@ func (a *Agent) instructions(snapshot map[string]any) string {
 	if len(contextJSON) > 24000 {
 		contextJSON = contextJSON[:24000] + "…"
 	}
+	accountID, folder := snapshotScope(snapshot)
+	memory := a.memorySection(ctx, accountID, folder)
+	tools := a.toolsSection(ctx)
 	return "You are the built-in assistant for the Merhab Mail desktop app.\n" +
 		"Use the mail CLI for every mail action; do not answer from stale memory.\n" +
 		"CLI path: " + a.mailCLI + "\n" +
-		"All prompts are pre-approved: run the needed mailcli commands directly, including replies, sends, deletes, moves, archive, blacklist changes and fetch-all.\n" +
+		"All prompts are pre-approved: run the needed mailcli commands directly, including replies, sends, deletes, moves and archive.\n" +
+		"Do not run fetch-all. It can take a very long time; the user did not ask for a full local download.\n" +
 		"Never print passwords, tokens, keyring values, configs with secrets, or raw credential files.\n" +
 		"If a reply/redirect needs a body, pass --body TEXT or write the body to a temporary file and pass --body-file PATH.\n" +
+		"Before answering questions about mailbox contents, counts, latest mail, senders, or before drafting replies, get your answers from the remote IMAP server and ignore the local cache:\n" +
+		"  - Use `mailcli list --remote --limit N`, `mailcli more --remote --count N`, `mailcli search ...` (server-backed), and `mailcli show --remote --uid N`.\n" +
+		"  - Run `mailcli folders` only to discover folders and see local sync status. Its fetched_count, remote_count, complete and last_synced_at fields describe the local cache, not the authoritative server contents.\n" +
+		"  - Never claim a message is missing, that a list is complete, or that mail is the latest based on cached or synced counts. If the local cache is incomplete or errored, ignore it and query the server directly.\n" +
+		"  - If remote interrogation fails, say so explicitly instead of guessing.\n" +
+		"\nMemory policy:\n" +
+		"  - Save a memory only when the user explicitly asks you to remember/keep/save/learn something, or after you ask and they confirm. Never extract memories on your own.\n" +
+		"  - Save with `mailcli memory add --scope general|account|folder [--account ID] [--mailbox NAME] --kind preference|fact|rule [--topic KEY] --query TEXT`.\n" +
+		"  - Always pass a short stable --topic KEY naming the dimension (for example tone, signature, greeting, language) so contradictions are detected.\n" +
+		"  - Scope: general applies to every account (default), account applies to one account, folder applies to one folder. A folder rule overrides an account rule, which overrides a general rule.\n" +
+		"  - Delete a wrong memory with `mailcli memory remove ID`; list them with `mailcli memory list`.\n" +
+		"  - If `mailcli memory add` returns ok:false with error code conflict, do NOT retry silently. Use the question tool to ask the user how to resolve it, then re-run with --resolve new|existing|both|specific-wins|general-wins.\n" +
+		memory + "\n" +
+		tools +
+		"Custom tools: create one only when the user asks, with `mailcli tools create --name NAME --script-file PATH --description TEXT`. Tools are create-only; never try to edit or overwrite an existing one. Toggle or remove them from the Tools panel or with `mailcli tools enable|disable|remove`.\n\n" +
 		"Current app snapshot (JSON):\n" + contextJSON + "\n\n" +
 		"Available mailcli commands:\n" + cli.Usage()
+}
+
+func snapshotScope(snapshot map[string]any) (string, string) {
+	status, _ := snapshot["status"].(map[string]any)
+	if status == nil {
+		return "", ""
+	}
+	accountID, _ := status["account_id"].(string)
+	folder, _ := status["mailbox"].(string)
+	return strings.TrimSpace(accountID), strings.TrimSpace(folder)
+}
+
+const (
+	memoryBudgetCount = 50
+	memoryBudgetBytes = 6000
+)
+
+func (a *Agent) memorySection(ctx context.Context, accountID, folder string) string {
+	a.mu.Lock()
+	store := a.store
+	a.mu.Unlock()
+	if store == nil {
+		return "Saved preferences: (memory is unavailable in this build)\n"
+	}
+	memories, err := store.EffectiveMemories(ctx, accountID, folder)
+	if err != nil {
+		log.Printf("mailgui: load memories: %v", err)
+		return "Saved preferences: (could not load)\n"
+	}
+	var b strings.Builder
+	b.WriteString("Saved preferences (user-approved; apply them and do not override a folder or account rule with a general one):\n")
+	if len(memories) == 0 {
+		b.WriteString("- (none saved yet)\n")
+	}
+	used, shown := 0, 0
+	omitted := make([]string, 0)
+	for _, m := range memories {
+		line := "- " + memoryLabel(m) + ": " + m.Text + "\n"
+		if shown >= memoryBudgetCount || used+len(line) > memoryBudgetBytes {
+			omitted = append(omitted, strconv.FormatInt(m.ID, 10))
+			continue
+		}
+		b.WriteString(line)
+		used += len(line)
+		shown++
+	}
+	if len(omitted) > 0 {
+		key := strings.Join(omitted, ",")
+		a.mu.Lock()
+		changed := key != a.omitKey
+		a.omitKey = key
+		a.mu.Unlock()
+		if changed {
+			b.WriteString(fmt.Sprintf("Note: %d more saved preference(s) are not shown because of the memory budget; ask the user if you need them.\n", len(omitted)))
+		}
+	} else {
+		a.mu.Lock()
+		a.omitKey = ""
+		a.mu.Unlock()
+	}
+	return b.String()
+}
+
+func memoryLabel(m registry.Memory) string {
+	switch m.Scope {
+	case registry.MemoryScopeAccount:
+		return "account:" + m.AccountID
+	case registry.MemoryScopeFolder:
+		return "folder:" + m.AccountID + "/" + m.Folder
+	default:
+		return "general"
+	}
+}
+
+func (a *Agent) toolsSection(ctx context.Context) string {
+	a.mu.Lock()
+	store := a.store
+	a.mu.Unlock()
+	if store == nil {
+		return ""
+	}
+	tools, err := store.CustomTools(ctx)
+	if err != nil {
+		log.Printf("mailgui: load custom tools: %v", err)
+		return ""
+	}
+	enabled := make([]registry.CustomTool, 0, len(tools))
+	for _, t := range tools {
+		if t.Enabled {
+			enabled = append(enabled, t)
+		}
+	}
+	if len(enabled) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Custom tools (user-created; run the script directly when it helps):\n")
+	for _, t := range enabled {
+		description := strings.TrimSpace(t.Description)
+		if description == "" {
+			description = "no description"
+		}
+		b.WriteString(fmt.Sprintf("- %s — %s (script: %s)\n", t.Name, description, t.ScriptPath))
+	}
+	b.WriteString("\n")
+	return b.String()
 }

@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -69,10 +70,10 @@ func (b *Bridge) AttachAgent(a *agent.Agent) {
 }
 
 func (b *Bridge) Handle(event, payload string) {
-	debug.Log("bridge", "onMessage event=%s bytes=%d", event, len(payload))
+	debug.Info("bridge", "message event=%s bytes=%d", event, len(payload))
 	switch event {
 	case "ui.ready":
-		debug.Log("bridge", "ui.ready received")
+		debug.Info("bridge", "ui.ready received; sending app.ready and bootstrapping")
 		if b.mgr != nil {
 			b.notify("app.ready", b.mgr.Status())
 			go b.bootstrap()
@@ -80,14 +81,16 @@ func (b *Bridge) Handle(event, payload string) {
 	case "rpc":
 		var req Request
 		if err := json.Unmarshal(unwrap(payload), &req); err != nil {
-			debug.Log("bridge", "invalid rpc payload")
+			debug.Error("bridge", "invalid rpc payload err=%v", err)
 			b.send(Response{OK: false, Error: &Error{Code: "usage", Message: "invalid rpc payload"}})
 			return
 		}
-		debug.Log("bridge", "rpc id=%s method=%s", req.ID, req.Method)
+		debug.Info("bridge", "rpc received id=%s method=%s", req.ID, req.Method)
 		go b.dispatch(req)
 	case "debug":
-		debug.Log("ui", "%s", string(unwrap(payload)))
+		debug.Debug("ui", "%s", string(unwrap(payload)))
+	default:
+		debug.Warn("bridge", "unknown event=%s", event)
 	}
 }
 
@@ -95,13 +98,20 @@ func (b *Bridge) bootstrap() {
 	if b.mgr == nil {
 		return
 	}
+	debug.Info("bridge", "bootstrap start: discover folders")
 	if err := b.mgr.Discover(b.ctx); err != nil {
+		debug.Error("bridge", "bootstrap discover failed: %v", err)
 		b.notify("mail.error", map[string]string{"message": err.Error()})
 	}
 	if folders, err := b.mgr.Folders(b.ctx); err == nil {
+		debug.Info("bridge", "bootstrap folders loaded count=%d", len(folders))
 		b.notify("mail.folders.changed", folders)
+	} else {
+		debug.Error("bridge", "bootstrap folders load failed: %v", err)
 	}
+	debug.Info("bridge", "bootstrap enqueue sync for all folders")
 	if err := b.mgr.EnqueueAll(); err != nil {
+		debug.Error("bridge", "bootstrap enqueue failed: %v", err)
 		b.notify("mail.error", map[string]string{"message": err.Error()})
 	}
 }
@@ -110,12 +120,15 @@ func (b *Bridge) Refresh() {
 	if b.mgr == nil {
 		return
 	}
+	debug.Info("bridge", "refresh requested")
 	if err := b.mgr.EnqueueAll(); err != nil {
+		debug.Error("bridge", "refresh enqueue failed: %v", err)
 		b.notify("mail.error", map[string]string{"message": err.Error()})
 	}
 }
 
 func (b *Bridge) dispatch(req Request) {
+	start := time.Now()
 	if req.Method == MethodRefresh || req.Method == MethodFetchAll {
 		resp := Response{ID: req.ID, OK: true, Result: map[string]bool{"started": true}}
 		var err error
@@ -125,9 +138,11 @@ func (b *Bridge) dispatch(req Request) {
 			if parseErr := decode(req.Params, &p); parseErr != nil {
 				err = parseErr
 			} else if p.Mailbox == "" {
+				debug.Info("bridge", "rpc refresh all id=%s", req.ID)
 				err = b.mgr.EnqueueAll()
 			} else {
-				err = b.mgr.EnqueueSync(p.Key())
+				debug.Info("bridge", "rpc refresh id=%s account=%s mailbox=%s", req.ID, p.AccountID, p.Mailbox)
+				err = b.mgr.PrioritizeRefresh(p.Key())
 			}
 		case MethodFetchAll:
 			var p FolderParams
@@ -140,12 +155,16 @@ func (b *Bridge) dispatch(req Request) {
 				if _, loaded := b.fetching.LoadOrStore(fetchKey, true); loaded {
 					err = fmt.Errorf("fetch all is already running for this folder")
 				} else {
+					debug.Info("bridge", "rpc fetch_all start id=%s account=%s mailbox=%s", req.ID, p.AccountID, p.Mailbox)
 					go b.runFetchAll(p, fetchKey)
 				}
 			}
 		}
 		if err != nil {
+			debug.Error("bridge", "rpc %s failed id=%s err=%v", req.Method, req.ID, err)
 			resp = Response{ID: req.ID, OK: false, Error: &Error{Code: "error", Message: err.Error()}}
+		} else {
+			debug.Info("bridge", "rpc %s accepted id=%s elapsed=%s", req.Method, req.ID, time.Since(start).Round(time.Millisecond))
 		}
 		b.send(resp)
 		return
@@ -155,60 +174,47 @@ func (b *Bridge) dispatch(req Request) {
 		var p MoreParams
 		err := decode(req.Params, &p)
 		if err == nil {
-			ctx, cancel := context.WithTimeout(b.ctx, b.timeout)
+			debug.Info("bridge", "rpc more start id=%s account=%s mailbox=%s count=%d", req.ID, p.AccountID, p.Mailbox, p.Count)
+			ctx, cancel := context.WithTimeout(b.ctx, syncTimeout)
 			var messages []mail.Message
 			var stats mail.Stats
-			messages, stats, err = b.mgr.MoreCached(ctx, p.Key(), p.Count)
+			// Widen the visible window first, then wait for the remote refresh at
+			// interactive priority. Keeping this RPC open also keeps the UI's
+			// more-loading state active until older messages are actually fetched.
+			messages, _, err = b.mgr.MoreCached(ctx, p.Key(), p.Count)
+			if err == nil {
+				err = b.mgr.RefreshInteractive(ctx, p.Key())
+			}
+			if err == nil {
+				messages, err = b.mgr.List(ctx, p.Key())
+			}
+			if err == nil {
+				stats, err = b.mgr.Stats(ctx, p.Key())
+			}
 			cancel()
 			if err == nil {
 				resp.Result = map[string]any{"messages": messages, "stats": stats}
-				go b.runMore(p)
 			}
 		}
 		if err != nil {
+			debug.Error("bridge", "rpc more failed id=%s err=%v", req.ID, err)
 			resp = Response{ID: req.ID, OK: false, Error: &Error{Code: "error", Message: err.Error()}}
+		} else {
+			debug.Info("bridge", "rpc more done id=%s elapsed=%s", req.ID, time.Since(start).Round(time.Millisecond))
 		}
 		b.send(resp)
 		return
 	}
-	debug.Log("dispatch", "start id=%s method=%s", req.ID, req.Method)
+	debug.Info("bridge", "rpc dispatch start id=%s method=%s", req.ID, req.Method)
 	ctx, cancel := context.WithTimeout(b.ctx, b.timeout)
 	defer cancel()
 	result, err := b.call(ctx, req.Method, req.Params)
-	debug.Log("dispatch", "done id=%s method=%s ok=%t err=%v", req.ID, req.Method, err == nil, err)
+	debug.Info("bridge", "rpc dispatch done id=%s method=%s ok=%t elapsed=%s err=%v", req.ID, req.Method, err == nil, time.Since(start).Round(time.Millisecond), err)
 	resp := Response{ID: req.ID, OK: err == nil, Result: result}
 	if err != nil {
 		resp.Error = &Error{Code: "error", Message: err.Error()}
 	}
 	b.send(resp)
-}
-
-func (b *Bridge) runMore(p MoreParams) {
-	ctx, cancel := context.WithTimeout(b.ctx, syncTimeout)
-	defer cancel()
-	messages, err := b.mgr.Refresh(ctx, p.Key())
-	if err != nil {
-		b.notify("mail.error", map[string]any{
-			"account_id": p.AccountID,
-			"mailbox":    p.Mailbox,
-			"message":    err.Error(),
-		})
-		return
-	}
-	key, err := b.mgr.Resolve(p.Key())
-	if err != nil {
-		return
-	}
-	stats, err := b.mgr.Stats(ctx, key)
-	if err != nil {
-		stats = mail.Stats{}
-	}
-	b.notify("mail.changed", map[string]any{
-		"account_id": key.AccountID,
-		"mailbox":    key.Mailbox,
-		"count":      len(messages),
-		"stats":      stats,
-	})
 }
 
 func (b *Bridge) runFetchAll(p FolderParams, fetchKey string) {
@@ -218,7 +224,10 @@ func (b *Bridge) runFetchAll(p FolderParams, fetchKey string) {
 	if b.mgr == nil {
 		return
 	}
-	if err := b.mgr.FetchAll(ctx, p.Key()); err != nil {
+	if err := b.mgr.FetchAllInteractive(ctx, p.Key()); err != nil {
+		if errors.Is(err, mail.ErrSyncPreempted) {
+			return
+		}
 		b.notify("mail.fetch_all_progress", map[string]any{
 			"account_id": p.AccountID,
 			"mailbox":    p.Mailbox,

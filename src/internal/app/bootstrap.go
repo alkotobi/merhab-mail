@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"merhabmail/internal/config"
+	"merhabmail/internal/debug"
 	"merhabmail/internal/filter"
 	"merhabmail/internal/registry"
 )
@@ -16,6 +17,7 @@ type Bootstrap struct {
 }
 
 func Start(ctx context.Context, cfg *config.Config) (*Bootstrap, error) {
+	debug.Info("bootstrap", "opening registry path=%s", cfg.CentralDBPath())
 	reg, err := registry.Open(cfg.CentralDBPath())
 	if err != nil {
 		return nil, err
@@ -25,7 +27,9 @@ func Start(ctx context.Context, cfg *config.Config) (*Bootstrap, error) {
 		_ = reg.Close()
 		return nil, err
 	}
+	debug.Info("bootstrap", "accounts loaded count=%d", len(accounts))
 	if len(accounts) == 0 {
+		debug.Info("bootstrap", "no accounts found; creating default account user=%s host=%s", cfg.User, cfg.Host)
 		account, err := reg.UpsertAccount(ctx, registry.Account{
 			ID:             registry.AccountID(cfg.User, cfg.Host),
 			Name:           cfg.User,
@@ -49,6 +53,7 @@ func Start(ctx context.Context, cfg *config.Config) (*Bootstrap, error) {
 			return nil, err
 		}
 		accounts = []registry.Account{account}
+		debug.Info("bootstrap", "default account created id=%s", account.ID)
 	}
 	if err := importLegacyBlacklist(ctx, reg, cfg); err != nil {
 		_ = reg.Close()
@@ -70,6 +75,7 @@ func Start(ctx context.Context, cfg *config.Config) (*Bootstrap, error) {
 			return nil, err
 		}
 	}
+	debug.Info("bootstrap", "ready accounts=%d blacklist_entries=%d", len(accounts), len(entries))
 	return &Bootstrap{Registry: reg, Accounts: accounts, Blacklist: list}, nil
 }
 

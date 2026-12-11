@@ -14,27 +14,28 @@ import (
 )
 
 type fakeSource struct {
-	mailbox        string
-	mailboxes      []imapclient.Mailbox
-	headers        []imapclient.Header
-	raw            []byte
-	previewed      map[uint32]int
-	bodies         map[uint32]int
-	seenCalls      map[uint32]int
-	unseenCalls    map[uint32]int
-	archiveCalls   map[uint32]int
-	junkCalls      map[uint32]int
-	moveCalls      map[string]int
-	batchRead      map[string]int
-	batchArchive   int
-	batchMove      map[string]int
-	batchDelete    int
-	appendCalls    int
-	lastSent       []byte
-	deleteCalls    map[uint32]int
-	uidCalls       int
-	createdFolders *[]string
-	closed         bool
+	mailbox           string
+	mailboxes         []imapclient.Mailbox
+	headers           []imapclient.Header
+	raw               []byte
+	previewed         map[uint32]int
+	bodies            map[uint32]int
+	seenCalls         map[uint32]int
+	unseenCalls       map[uint32]int
+	archiveCalls      map[uint32]int
+	junkCalls         map[uint32]int
+	moveCalls         map[string]int
+	batchRead         map[string]int
+	batchArchive      int
+	batchMove         map[string]int
+	batchDelete       int
+	appendCalls       int
+	lastSent          []byte
+	deleteCalls       map[uint32]int
+	uidCalls          int
+	headersSinceCalls int
+	createdFolders    *[]string
+	closed            bool
 }
 
 func newFakeSource() *fakeSource {
@@ -70,15 +71,100 @@ func (f *fakeSource) Mailbox() string {
 	return "INBOX"
 }
 
+func (f *fakeSource) SelectMailbox(_ context.Context, name string) error {
+	f.mailbox = name
+	return nil
+}
+
+func (f *fakeSource) SyncStatus(context.Context) (imapclient.SyncStatus, error) {
+	var next uint32 = 1
+	for _, h := range f.headers {
+		if h.UID >= next {
+			next = h.UID + 1
+		}
+	}
+	return imapclient.SyncStatus{UIDNext: next, UIDValidity: 1, NumMessages: uint32(len(f.headers))}, nil
+}
+
+func (f *fakeSource) HeadersSince(ctx context.Context, uid uint32) ([]imapclient.Header, error) {
+	f.headersSinceCalls++
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]imapclient.Header, 0, len(f.headers))
+	for _, h := range f.headers {
+		if h.UID >= uid {
+			out = append(out, h)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeSource) FlagsChangedSince(context.Context, uint64) (map[uint32][]string, error) {
+	uids, err := f.UIDs(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[uint32][]string, len(uids))
+	for _, uid := range uids {
+		out[uid] = []string{}
+	}
+	return out, nil
+}
+
+func (f *fakeSource) Bodies(ctx context.Context, uids []uint32) (map[uint32][]byte, error) {
+	out := make(map[uint32][]byte, len(uids))
+	for _, uid := range uids {
+		body, err := f.BodyFull(ctx, uid)
+		if err != nil {
+			return nil, err
+		}
+		out[uid] = body
+	}
+	return out, nil
+}
+
 func (f *fakeSource) UIDValidity(context.Context) (uint32, error) { return 1, nil }
 
 func (f *fakeSource) UIDs(ctx context.Context) ([]uint32, error) {
+	return f.SearchUIDs(ctx, imapclient.SearchQuery{})
+}
+
+func (f *fakeSource) SearchUIDs(ctx context.Context, q imapclient.SearchQuery) ([]uint32, error) {
 	f.uidCalls++
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	contains := func(hay, needle string) bool {
+		needle = strings.TrimSpace(strings.ToLower(needle))
+		if needle == "" {
+			return true
+		}
+		return strings.Contains(strings.ToLower(hay), needle)
+	}
 	out := make([]uint32, 0, len(f.headers))
 	for _, h := range f.headers {
+		if !contains(h.From+" "+h.FromName, q.From) {
+			continue
+		}
+		if !contains(h.To, q.To) {
+			continue
+		}
+		if !contains(h.Subject, q.Subject) {
+			continue
+		}
+		if q.Text != "" {
+			hay := strings.ToLower(h.From + " " + h.FromName + " " + h.To + " " + h.Subject)
+			if !strings.Contains(hay, strings.ToLower(q.Text)) {
+				continue
+			}
+		}
+		if !q.Since.IsZero() && h.Date.Before(q.Since) {
+			continue
+		}
+		if !q.Before.IsZero() && !h.Date.Before(q.Before) {
+			continue
+		}
 		out = append(out, h.UID)
 	}
 	return out, nil
@@ -328,6 +414,66 @@ func TestListUsesCacheWithoutIMAP(t *testing.T) {
 	}
 	if src.uidCalls != before {
 		t.Fatalf("List hit IMAP %d times", src.uidCalls-before)
+	}
+}
+
+func TestRemoteListBypassesCache(t *testing.T) {
+	ctx := context.Background()
+	src := newFakeSource()
+	s := New(src, newTestStore(t), filter.New(), 10, 0)
+	messages, err := s.RemoteList(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 3 {
+		t.Fatalf("messages = %d, want 3", len(messages))
+	}
+	if messages[0].UID != 3 || messages[0].Subject != "Quarterly report" {
+		t.Fatalf("first message = %+v", messages[0])
+	}
+}
+
+func TestRemoteMoreWidensServerWindow(t *testing.T) {
+	ctx := context.Background()
+	src := newFakeSource()
+	s := New(src, newTestStore(t), filter.New(), 1, 0)
+	first, err := s.RemoteList(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 1 {
+		t.Fatalf("initial remote messages = %d, want 1", len(first))
+	}
+	expanded, err := s.RemoteMore(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(expanded) != 3 {
+		t.Fatalf("expanded remote messages = %d, want 3", len(expanded))
+	}
+}
+
+func TestRemoteShowBypassesCache(t *testing.T) {
+	ctx := context.Background()
+	src := newFakeSource()
+	src.raw = []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\ncached body")
+	s := New(src, newTestStore(t), filter.New(), 10, 64)
+	if _, err := s.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Show(ctx, 3); err != nil {
+		t.Fatal(err)
+	}
+	src.raw = []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nserver body")
+	detail, err := s.RemoteShow(ctx, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(detail.Body, "server body") {
+		t.Fatalf("remote body = %q", detail.Body)
+	}
+	if strings.Contains(detail.Body, "cached body") {
+		t.Fatalf("remote show used cached body = %q", detail.Body)
 	}
 }
 
@@ -655,5 +801,25 @@ func TestComposeReplyAndReplyAll(t *testing.T) {
 	}
 	if all.InReplyTo != "<abc@example.org>" {
 		t.Fatalf("in-reply-to = %q", all.InReplyTo)
+	}
+}
+
+func TestRefreshUsesIncrementalSearchAfterFullSync(t *testing.T) {
+	ctx := context.Background()
+	src := newFakeSource()
+	s := New(src, newTestStore(t), filter.New(), 10, 0)
+	if _, err := s.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	uidCalls := src.uidCalls
+	src.headers = append(src.headers, imapclient.Header{UID: 4, From: "new@example.com", Subject: "new", Date: time.Unix(110, 0)})
+	if _, err := s.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if src.uidCalls != uidCalls {
+		t.Fatalf("incremental refresh ran full UID search (%d extra)", src.uidCalls-uidCalls)
+	}
+	if src.headersSinceCalls != 1 {
+		t.Fatalf("HeadersSince calls = %d, want 1", src.headersSinceCalls)
 	}
 }

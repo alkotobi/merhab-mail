@@ -15,26 +15,34 @@ type MailboxInfo struct {
 }
 
 type Folder struct {
-	ID           int64    `json:"id"`
-	AccountID    string   `json:"account_id"`
-	Name         string   `json:"name"`
-	Delimiter    string   `json:"delimiter"`
-	Attributes   []string `json:"attributes"`
-	Selectable   bool     `json:"selectable"`
-	SyncEnabled  bool     `json:"sync_enabled"`
-	UIDValidity  uint32   `json:"uid_validity"`
-	UIDCount     int      `json:"uid_count"`
-	LastSyncedAt int64    `json:"last_synced_at"`
-	LastError    string   `json:"last_error"`
-	CreatedAt    int64    `json:"created_at"`
-	UpdatedAt    int64    `json:"updated_at"`
+	ID             int64    `json:"id"`
+	AccountID      string   `json:"account_id"`
+	Name           string   `json:"name"`
+	Delimiter      string   `json:"delimiter"`
+	Attributes     []string `json:"attributes"`
+	Selectable     bool     `json:"selectable"`
+	SyncEnabled    bool     `json:"sync_enabled"`
+	UIDValidity    uint32   `json:"uid_validity"`
+	UIDCount       int      `json:"uid_count"`
+	UIDNext        uint32   `json:"uid_next"`
+	HighestModSeq  uint64   `json:"highest_mod_seq"`
+	FetchedCount   int      `json:"fetched_count"`
+	LastSyncedAt   int64    `json:"last_synced_at"`
+	LastFullSyncAt int64    `json:"last_full_sync_at"`
+	LastError      string   `json:"last_error"`
+	CreatedAt      int64    `json:"created_at"`
+	UpdatedAt      int64    `json:"updated_at"`
 }
 
 type FolderSyncState struct {
-	UIDValidity  uint32
-	UIDCount     int
-	LastSyncedAt int64
-	LastError    string
+	UIDValidity    uint32
+	UIDCount       int
+	UIDNext        uint32
+	HighestModSeq  uint64
+	FetchedCount   int
+	LastSyncedAt   int64
+	LastFullSyncAt int64
+	LastError      string
 }
 
 func IsSelectable(attributes []string) bool {
@@ -103,7 +111,7 @@ func (r *DB) DeactivateMissingFolders(ctx context.Context, accountID string, nam
 }
 
 func (r *DB) ListFolders(ctx context.Context, accountID string, enabledOnly bool) ([]Folder, error) {
-	query := `SELECT id, account_id, name, delimiter, attributes, selectable, sync_enabled, uidvalidity, uid_count, last_synced_at, last_error, created_at, updated_at FROM folders WHERE 1=1`
+	query := `SELECT id, account_id, name, delimiter, attributes, selectable, sync_enabled, uidvalidity, uid_count, uid_next, highest_mod_seq, fetched_count, last_synced_at, last_full_sync_at, last_error, created_at, updated_at FROM folders WHERE 1=1`
 	args := make([]any, 0, 2)
 	if accountID != "" {
 		query += ` AND account_id = ?`
@@ -133,8 +141,8 @@ func (r *DB) GetFolder(ctx context.Context, accountID, name string) (Folder, err
 	var folder Folder
 	var raw string
 	var selectable, syncEnabled int
-	err := r.db.QueryRowContext(ctx, `SELECT id, account_id, name, delimiter, attributes, selectable, sync_enabled, uidvalidity, uid_count, last_synced_at, last_error, created_at, updated_at FROM folders WHERE account_id = ? AND name = ?`, accountID, name).
-		Scan(&folder.ID, &folder.AccountID, &folder.Name, &folder.Delimiter, &raw, &selectable, &syncEnabled, &folder.UIDValidity, &folder.UIDCount, &folder.LastSyncedAt, &folder.LastError, &folder.CreatedAt, &folder.UpdatedAt)
+	err := r.db.QueryRowContext(ctx, `SELECT id, account_id, name, delimiter, attributes, selectable, sync_enabled, uidvalidity, uid_count, uid_next, highest_mod_seq, fetched_count, last_synced_at, last_full_sync_at, last_error, created_at, updated_at FROM folders WHERE account_id = ? AND name = ?`, accountID, name).
+		Scan(&folder.ID, &folder.AccountID, &folder.Name, &folder.Delimiter, &raw, &selectable, &syncEnabled, &folder.UIDValidity, &folder.UIDCount, &folder.UIDNext, &folder.HighestModSeq, &folder.FetchedCount, &folder.LastSyncedAt, &folder.LastFullSyncAt, &folder.LastError, &folder.CreatedAt, &folder.UpdatedAt)
 	if err != nil {
 		return Folder{}, err
 	}
@@ -145,8 +153,8 @@ func (r *DB) GetFolder(ctx context.Context, accountID, name string) (Folder, err
 }
 
 func (r *DB) SetFolderSyncState(ctx context.Context, accountID, name string, state FolderSyncState) error {
-	_, err := r.db.ExecContext(ctx, `UPDATE folders SET uidvalidity = ?, uid_count = ?, last_synced_at = ?, last_error = ?, updated_at = ? WHERE account_id = ? AND name = ?`,
-		state.UIDValidity, state.UIDCount, state.LastSyncedAt, state.LastError, time.Now().Unix(), accountID, name)
+	_, err := r.db.ExecContext(ctx, `UPDATE folders SET uidvalidity = ?, uid_count = ?, uid_next = ?, highest_mod_seq = ?, fetched_count = ?, last_synced_at = ?, last_full_sync_at = ?, last_error = ?, updated_at = ? WHERE account_id = ? AND name = ?`,
+		state.UIDValidity, state.UIDCount, state.UIDNext, state.HighestModSeq, state.FetchedCount, state.LastSyncedAt, state.LastFullSyncAt, state.LastError, time.Now().Unix(), accountID, name)
 	return err
 }
 
@@ -159,7 +167,7 @@ func scanFolder(scan scanner) (Folder, error) {
 	var folder Folder
 	var raw string
 	var selectable, syncEnabled int
-	if err := scan(&folder.ID, &folder.AccountID, &folder.Name, &folder.Delimiter, &raw, &selectable, &syncEnabled, &folder.UIDValidity, &folder.UIDCount, &folder.LastSyncedAt, &folder.LastError, &folder.CreatedAt, &folder.UpdatedAt); err != nil {
+	if err := scan(&folder.ID, &folder.AccountID, &folder.Name, &folder.Delimiter, &raw, &selectable, &syncEnabled, &folder.UIDValidity, &folder.UIDCount, &folder.UIDNext, &folder.HighestModSeq, &folder.FetchedCount, &folder.LastSyncedAt, &folder.LastFullSyncAt, &folder.LastError, &folder.CreatedAt, &folder.UpdatedAt); err != nil {
 		return Folder{}, err
 	}
 	folder.Attributes = decodeAttributes(raw)

@@ -6,9 +6,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"merhabmail/internal/config"
-	"merhabmail/internal/debug"
 	"merhabmail/internal/filter"
 	"merhabmail/internal/imapclient"
 	"merhabmail/internal/store"
@@ -26,14 +26,18 @@ type Service struct {
 	syncMu sync.Mutex
 	mu     sync.Mutex
 
-	mailbox     string
-	uidValidity uint32
-	messages    []Message
-	total       int
-	blocked     int
-	fetched     int
-	hasMore     bool
-	ready       bool
+	mailbox        string
+	uidValidity    uint32
+	syncUIDCount   int
+	syncUIDNext    uint32
+	syncModSeq     uint64
+	lastFullSyncAt int64
+	messages       []Message
+	total          int
+	blocked        int
+	fetched        int
+	hasMore        bool
+	ready          bool
 }
 
 func New(source imapclient.Source, st *store.Store, list *filter.List, limit, previewBytes int) *Service {
@@ -148,27 +152,184 @@ func (s *Service) List(ctx context.Context) ([]Message, error) {
 }
 
 func (s *Service) Search(ctx context.Context, query string) ([]Message, error) {
-	all, err := s.List(ctx)
+	return s.SearchMessages(ctx, SearchQuery{Text: query})
+}
+
+func (s *Service) SearchMessages(ctx context.Context, q SearchQuery) ([]Message, error) {
+	if q.Empty() {
+		return s.List(ctx)
+	}
+	// If only attachment/date/text-on-preview filters are requested, fall back to cached/local filtering after ensuring some cache.
+	needsServer := strings.TrimSpace(q.Text) != "" || strings.TrimSpace(q.From) != "" || strings.TrimSpace(q.To) != "" || strings.TrimSpace(q.CC) != "" || strings.TrimSpace(q.Subject) != "" || strings.TrimSpace(q.Body) != "" || !qHasDate(q)
+	_ = needsServer
+	crit := imapclient.SearchQuery{
+		From:    strings.TrimSpace(q.From),
+		To:      strings.TrimSpace(q.To),
+		CC:      strings.TrimSpace(q.CC),
+		Subject: strings.TrimSpace(q.Subject),
+		Body:    strings.TrimSpace(q.Body),
+	}
+	if t, err := ParseSearchDate(q.Since); err == nil {
+		crit.Since = t
+	}
+	if t, err := ParseSearchDate(q.Before); err == nil {
+		if !t.IsZero() && len(strings.TrimSpace(q.Before)) <= 10 {
+			t = t.Add(24 * time.Hour)
+		}
+		crit.Before = t
+	}
+	text := strings.TrimSpace(q.Text)
+	fields := q.Fields
+	if len(fields) == 0 && text != "" {
+		fields = []SearchField{FieldFrom, FieldTo, FieldSubject, FieldBody}
+	}
+	var uids []uint32
+	var err error
+	if text == "" {
+		uids, err = s.source.SearchUIDs(ctx, crit)
+	} else {
+		// OR across selected server-searchable fields
+		seen := map[uint32]bool{}
+		searchable := 0
+		for _, f := range fields {
+			c := crit
+			switch f {
+			case FieldFrom:
+				c.From = text
+				searchable++
+			case FieldTo:
+				c.To = text
+				searchable++
+			case FieldCC:
+				c.CC = text
+				searchable++
+			case FieldSubject:
+				c.Subject = text
+				searchable++
+			case FieldBody:
+				c.Body = text
+				searchable++
+			case FieldText:
+				c = imapclient.SearchQuery{Text: text, Since: crit.Since, Before: crit.Before}
+				searchable++
+			default:
+				continue
+			}
+			part, e := s.source.SearchUIDs(ctx, c)
+			if e != nil {
+				err = e
+				break
+			}
+			for _, uid := range part {
+				seen[uid] = true
+			}
+		}
+		if err == nil && searchable == 0 {
+			// only attachment/date fields requested with text; fall back to server TEXT
+			c := crit
+			c.Text = text
+			part, e := s.source.SearchUIDs(ctx, c)
+			err = e
+			for _, uid := range part {
+				seen[uid] = true
+			}
+		}
+		if err == nil {
+			for uid := range seen {
+				uids = append(uids, uid)
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
-		return all, nil
+	if len(uids) == 0 {
+		return []Message{}, nil
 	}
-	out := make([]Message, 0, len(all))
-	for _, m := range all {
-		haystack := strings.ToLower(m.From + " " + m.FromName + " " + m.To + " " + m.Subject + " " + m.Preview)
-		if strings.Contains(haystack, q) {
+	// newest first
+	sortSliceDesc(uids)
+	// limit to reasonable amount
+	if len(uids) > 500 {
+		uids = uids[:500]
+	}
+
+	headers, err := s.source.Headers(ctx, uids)
+	if err != nil {
+		return nil, err
+	}
+	// ensure we have attachment info only when needed
+	needAttach := q.HasField(FieldAttachment)
+	attach := map[uint32]bool{}
+	if needAttach {
+		attach, _ = s.source.AttachmentInfo(ctx, uids)
+	}
+	// update cache with found headers
+	if err := s.ensureIdentity(ctx); err == nil {
+		s.mu.Lock()
+		mailbox := s.mailbox
+		uidv := s.uidValidity
+		s.mu.Unlock()
+		for _, h := range headers {
+			_ = s.store.UpsertHeader(ctx, store.CachedMessage{
+				Mailbox: mailbox, UIDValidity: uidv, UID: h.UID, From: h.From, FromName: h.FromName,
+				Domain: store.DomainOf(h.From), To: h.To, Subject: h.Subject, Date: h.Date, Flags: h.Flags, Seen: h.Seen,
+				HasAttachments: attach[h.UID],
+			})
+		}
+	}
+	out := make([]Message, 0, len(headers))
+	for _, h := range headers {
+		m := Message{UID: h.UID, From: h.From, FromName: h.FromName, To: h.To, Subject: h.Subject, Date: h.Date, Flags: h.Flags, Seen: h.Seen, HasAttachments: attach[h.UID]}
+		var names []string
+		if needAttach {
+			// no names from headers; rely on cached attachment names if any
+			names = s.cachedAttachmentNames(ctx, m.UID)
+			m.HasAttachments = m.HasAttachments || len(names) > 0
+		}
+		if q.Matches(m, names) {
 			out = append(out, m)
 		}
 	}
 	return out, nil
 }
 
+func qHasDate(q SearchQuery) bool {
+	return strings.TrimSpace(q.Since) == "" && strings.TrimSpace(q.Before) == "" && !q.HasField(FieldDate) && !q.HasField(FieldSince) && !q.HasField(FieldBefore)
+}
+
+func sortSliceDesc(uids []uint32) {
+	sortS := func(i, j int) bool { return uids[i] > uids[j] }
+	_ = sortS
+	// simple sort
+	for i := 0; i < len(uids); i++ {
+		for j := i + 1; j < len(uids); j++ {
+			if uids[j] > uids[i] {
+				uids[i], uids[j] = uids[j], uids[i]
+			}
+		}
+	}
+}
+
+func (s *Service) cachedAttachmentNames(ctx context.Context, uid uint32) []string {
+	s.mu.Lock()
+	mailbox := s.mailbox
+	uidv := s.uidValidity
+	s.mu.Unlock()
+	atts, err := s.store.ListAttachments(ctx, mailbox, uidv, uid)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(atts))
+	for _, a := range atts {
+		out = append(out, a.Filename)
+	}
+	return out
+}
+
 func (s *Service) Show(ctx context.Context, uid uint32) (Detail, error) {
-	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return Detail{}, err
+	}
 	if _, err := s.List(ctx); err != nil {
 		return Detail{}, err
 	}
@@ -179,6 +340,7 @@ func (s *Service) Show(ctx context.Context, uid uint32) (Detail, error) {
 	mailbox := s.mailbox
 	uidValidity := s.uidValidity
 	blocked := s.list.Blocked
+	source := s.source
 	s.mu.Unlock()
 
 	cached, err := s.store.Cached(ctx, mailbox, uidValidity)
@@ -203,46 +365,55 @@ func (s *Service) Show(ctx context.Context, uid uint32) (Detail, error) {
 	}
 	needAttachments := !found.AttachmentsCaptured
 	if !stored || markup == "" || needAttachments {
-		raw, fetchErr := s.source.BodyFull(ctx, uid)
-		if fetchErr != nil {
+		if source == nil {
 			if !stored {
-				return Detail{}, fetchErr
+				return Detail{}, fmt.Errorf("message source is unavailable")
 			}
 		} else {
-			if !stored || markup == "" {
-				text, rendered, renderErr := imapclient.Render(raw)
-				if renderErr != nil {
-					if !stored {
-						return Detail{}, renderErr
+			raw, fetchErr := source.BodyFull(ctx, uid)
+			if fetchErr != nil {
+				if !stored {
+					return Detail{}, fetchErr
+				}
+			} else {
+				if !stored || markup == "" {
+					text, rendered, renderErr := imapclient.Render(raw)
+					if renderErr != nil {
+						if !stored {
+							return Detail{}, renderErr
+						}
+					} else {
+						body, markup = text, rendered
 					}
-				} else {
-					body, markup = text, rendered
 				}
-			}
-			attachments, parseErr := imapclient.ParseAttachments(raw)
-			if parseErr == nil {
-				if err := s.storeAttachments(ctx, mailbox, uidValidity, uid, attachments); err != nil {
-					return Detail{}, err
-				}
-				hasAttachments := len(attachments) > 0
-				if err := s.store.SetRenderedWithAttachments(ctx, mailbox, uidValidity, uid, body, markup, hasAttachments, true); err != nil {
-					return Detail{}, err
-				}
-				found.HasAttachments = hasAttachments
-				found.AttachmentsCaptured = true
-				s.mu.Lock()
-				for i := range s.messages {
-					if s.messages[i].UID != uid {
-						continue
+				attachments, parseErr := imapclient.ParseAttachments(raw)
+				if parseErr == nil {
+					if err := s.storeAttachments(ctx, mailbox, uidValidity, uid, attachments); err != nil {
+						return Detail{}, err
 					}
-					s.messages[i].HasAttachments = hasAttachments
+					hasAttachments := len(attachments) > 0
+					if err := s.store.SetRenderedWithAttachments(ctx, mailbox, uidValidity, uid, body, markup, hasAttachments, true); err != nil {
+						return Detail{}, err
+					}
+					found.HasAttachments = hasAttachments
+					found.AttachmentsCaptured = true
+					s.mu.Lock()
+					for i := range s.messages {
+						if s.messages[i].UID != uid {
+							continue
+						}
+						s.messages[i].HasAttachments = hasAttachments
+					}
+					s.mu.Unlock()
 				}
-				s.mu.Unlock()
 			}
 		}
 	}
 	if !found.Seen {
-		if err := s.source.MarkSeen(ctx, uid); err != nil {
+		if source == nil {
+			return Detail{}, fmt.Errorf("message source is unavailable")
+		}
+		if err := source.MarkSeen(ctx, uid); err != nil {
 			return Detail{}, err
 		}
 		flags := append([]string(nil), found.Flags...)
@@ -585,214 +756,6 @@ func (s *Service) Reload(ctx context.Context) error {
 	return err
 }
 
-func (s *Service) refresh(ctx context.Context) ([]Message, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	limit := s.limit
-	list := s.list
-	s.mu.Unlock()
-
-	mailbox := s.source.Mailbox()
-	if mailbox == "" {
-		mailbox = "INBOX"
-	}
-	uidValidity, err := s.source.UIDValidity(ctx)
-	if err != nil {
-		return nil, err
-	}
-	key := "uidvalidity:" + mailbox
-	current := strconv.FormatUint(uint64(uidValidity), 10)
-	stored, ok, err := s.store.Meta(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	if ok && stored != current {
-		if err := s.store.DeleteMailbox(ctx, mailbox); err != nil {
-			return nil, err
-		}
-	}
-	if !ok || stored != current {
-		if err := s.store.SetMeta(ctx, key, current); err != nil {
-			return nil, err
-		}
-	}
-	s.mu.Lock()
-	s.mailbox = mailbox
-	s.uidValidity = uidValidity
-	s.mu.Unlock()
-
-	uids, err := s.source.UIDs(ctx)
-	if err != nil {
-		return nil, err
-	}
-	windowSize := len(uids)
-	if windowSize > limit {
-		windowSize = limit
-	}
-	window := uids[:windowSize]
-
-	cached, err := s.store.Cached(ctx, mailbox, uidValidity)
-	if err != nil {
-		return nil, err
-	}
-	cachedByUID := map[uint32]store.CachedMessage{}
-	for _, m := range cached {
-		cachedByUID[m.UID] = m
-	}
-	missing := make([]uint32, 0)
-	for _, uid := range window {
-		if _, found := cachedByUID[uid]; !found {
-			missing = append(missing, uid)
-		}
-	}
-	if len(missing) > 0 {
-		headers, err := s.source.Headers(ctx, missing)
-		if err != nil {
-			return nil, err
-		}
-		for _, h := range headers {
-			m := store.CachedMessage{
-				Mailbox:     mailbox,
-				UIDValidity: uidValidity,
-				UID:         h.UID,
-				From:        h.From,
-				FromName:    h.FromName,
-				Domain:      store.DomainOf(h.From),
-				To:          h.To,
-				Subject:     h.Subject,
-				Date:        h.Date,
-				Flags:       append([]string(nil), h.Flags...),
-				Seen:        h.Seen,
-				Hidden:      list.Blocked(h.From, h.Subject),
-			}
-			if err := s.store.UpsertHeader(ctx, m); err != nil {
-				return nil, err
-			}
-			cachedByUID[h.UID] = m
-		}
-	}
-
-	if s.previewBytes > 0 {
-		previewed := 0
-		for _, uid := range window {
-			if previewed >= previewLimit {
-				break
-			}
-			m, found := cachedByUID[uid]
-			if found && !m.Hidden && m.Preview != "" {
-				cleaned := imapclient.Clean(m.Preview)
-				if cleaned != m.Preview {
-					if err := s.store.SetPreview(ctx, mailbox, uidValidity, uid, cleaned); err != nil {
-						return nil, err
-					}
-					m.Preview = cleaned
-					cachedByUID[uid] = m
-				}
-			}
-			if !found || m.Hidden || m.Preview != "" {
-				continue
-			}
-			preview, err := s.source.Preview(ctx, uid, s.previewBytes)
-			if err != nil {
-				continue
-			}
-			if err := s.store.SetPreview(ctx, mailbox, uidValidity, uid, preview); err != nil {
-				return nil, err
-			}
-			m.Preview = preview
-			cachedByUID[uid] = m
-			previewed++
-		}
-	}
-
-	live := make(map[uint32]bool, len(uids))
-	for _, uid := range uids {
-		live[uid] = true
-	}
-	cachedUIDs, err := s.store.CachedUIDs(ctx, mailbox, uidValidity)
-	if err != nil {
-		return nil, err
-	}
-	stale := make([]uint32, 0)
-	for _, uid := range cachedUIDs {
-		if !live[uid] {
-			stale = append(stale, uid)
-		}
-	}
-	if len(stale) > 0 {
-		if err := s.store.DeleteUIDs(ctx, mailbox, uidValidity, stale); err != nil {
-			return nil, err
-		}
-	}
-
-	cached, err = s.store.Cached(ctx, mailbox, uidValidity)
-	if err != nil {
-		return nil, err
-	}
-	refreshUIDs := make([]uint32, 0, len(cached))
-	for _, m := range cached {
-		refreshUIDs = append(refreshUIDs, m.UID)
-	}
-	if len(refreshUIDs) > 0 {
-		flagMap, err := s.source.Flags(ctx, refreshUIDs)
-		if err != nil {
-			return nil, err
-		}
-		for _, m := range cached {
-			flags, found := flagMap[m.UID]
-			if !found {
-				continue
-			}
-			seen := hasFlag(flags, "\\Seen")
-			if sameStrings(flags, m.Flags) && seen == m.Seen {
-				continue
-			}
-			if err := s.store.UpdateFlags(ctx, mailbox, uidValidity, m.UID, flags, seen); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	if _, err := s.store.Reclassify(ctx, mailbox, uidValidity, list); err != nil {
-		return nil, err
-	}
-	s.moveBlacklistedToJunk(ctx, mailbox, uids)
-	if err := s.store.SetMeta(ctx, "uidcount:"+mailbox, strconv.Itoa(len(uids))); err != nil {
-		return nil, err
-	}
-	return s.loadCached(ctx)
-}
-
-func (s *Service) moveBlacklistedToJunk(ctx context.Context, mailbox string, uids []uint32) {
-	if s == nil || s.source == nil || isJunkMailbox(mailbox) {
-		return
-	}
-	live := make(map[uint32]bool, len(uids))
-	for _, uid := range uids {
-		live[uid] = true
-	}
-	s.mu.Lock()
-	uidValidity := s.uidValidity
-	s.mu.Unlock()
-	cached, err := s.store.Cached(ctx, mailbox, uidValidity)
-	if err != nil {
-		debug.Log("mail", "junk scan failed: %v", err)
-		return
-	}
-	for _, item := range cached {
-		if !item.Hidden || !live[item.UID] {
-			continue
-		}
-		if err := s.source.MoveToJunk(ctx, item.UID); err != nil {
-			debug.Log("mail", "move uid %d to junk failed: %v", item.UID, err)
-			continue
-		}
-		debug.Log("mail", "moved blacklisted uid %d from %s to junk", item.UID, mailbox)
-	}
-}
-
 func (s *Service) messageVisible(mailbox string, message store.CachedMessage, blocked func(string, string) bool) bool {
 	if isJunkMailbox(mailbox) {
 		return true
@@ -819,12 +782,9 @@ func (s *Service) loadCached(ctx context.Context) ([]Message, error) {
 	limit := s.limit
 	s.mu.Unlock()
 
-	cached, err := s.store.Cached(ctx, mailbox, uidValidity)
+	cached, err := s.store.CachedWindow(ctx, mailbox, uidValidity, limit)
 	if err != nil {
 		return nil, err
-	}
-	if len(cached) > limit {
-		cached = cached[:limit]
 	}
 	messages := make([]Message, 0, len(cached))
 	blocked := 0
@@ -838,7 +798,10 @@ func (s *Service) loadCached(ctx context.Context) ([]Message, error) {
 	if isJunkMailbox(mailbox) {
 		blocked = 0
 	}
-	total := len(cached)
+	total, err := s.store.CachedCount(ctx, mailbox, uidValidity)
+	if err != nil {
+		return nil, err
+	}
 	if value, ok, err := s.store.Meta(ctx, "uidcount:"+mailbox); err == nil && ok {
 		if parsed, err := strconv.Atoi(value); err == nil && parsed >= 0 {
 			total = parsed

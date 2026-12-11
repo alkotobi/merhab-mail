@@ -5,11 +5,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"merhabmail/internal/app"
 	"merhabmail/internal/config"
+	"merhabmail/internal/debug"
 	"merhabmail/internal/filter"
 	"merhabmail/internal/mail"
 	"merhabmail/internal/registry"
@@ -28,37 +32,55 @@ func (s *stringList) Set(value string) error {
 }
 
 type options struct {
-	format       string
-	limit        int
-	count        int
-	query        string
-	uid          uint
-	accountID    string
-	mailbox      string
-	name         string
-	host         string
-	user         string
-	security     string
-	smtpHost     string
-	smtpPort     int
-	smtpSecurity string
-	smtpUser     string
-	port         int
-	id           string
-	dbPath       string
-	previewBytes int
-	uids         string
-	to           string
-	cc           string
-	email        string
-	subject      string
-	body         string
-	bodyFile     string
-	target       string
-	attachmentID string
-	attachments  stringList
-	kind         string
-	read         bool
+	format        string
+	limit         int
+	count         int
+	query         string
+	fields        stringList
+	from          string
+	toQuery       string
+	ccQuery       string
+	subjectQuery  string
+	bodyQuery     string
+	since         string
+	before        string
+	uid           uint
+	accountID     string
+	mailbox       string
+	name          string
+	host          string
+	user          string
+	security      string
+	smtpHost      string
+	smtpPort      int
+	smtpSecurity  string
+	smtpUser      string
+	port          int
+	id            string
+	dbPath        string
+	previewBytes  int
+	uids          string
+	to            string
+	cc            string
+	email         string
+	subject       string
+	body          string
+	bodyFile      string
+	target        string
+	attachmentID  string
+	attachments   stringList
+	kind          string
+	read          bool
+	remote        bool
+	memoryScope   string
+	memoryTopic   string
+	resolve       string
+	description   string
+	scriptFile    string
+	authType      string
+	oauthProvider string
+	oauthClientID string
+	provider      string
 }
 
 type Runner struct {
@@ -72,10 +94,12 @@ func New(cfg *config.Config, out, errOut io.Writer) *Runner {
 }
 
 func (r *Runner) Run(ctx context.Context, args []string) int {
+	start := time.Now()
 	if len(args) == 0 {
 		return r.fail("json", "usage", "missing command")
 	}
 	cmd := args[0]
+	debug.Info("cli", "run command=%s", cmd)
 	if cmd == "help" {
 		return r.write("json", Envelope{OK: true, Data: map[string]any{"usage": Usage()}})
 	}
@@ -87,6 +111,7 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 		"read-many": true, "delete-many": true, "archive-many": true, "move-many": true,
 		"compose": true, "send": true, "reply-send": true, "attachment-download": true,
 		"refresh": true, "sync": true, "fetch-all": true, "select": true,
+		"memory": true, "tools": true,
 	}
 	if !allowed[cmd] {
 		return r.fail("json", "usage", "unknown command "+cmd)
@@ -94,7 +119,7 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 
 	action := ""
 	parseArgs := args[1:]
-	if cmd == "accounts" || cmd == "blacklist" || cmd == "contacts" {
+	if cmd == "accounts" || cmd == "blacklist" || cmd == "contacts" || cmd == "memory" || cmd == "tools" {
 		if len(args) < 2 {
 			return r.fail("json", "usage", cmd+" needs an action")
 		}
@@ -109,6 +134,14 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 	fs.IntVar(&opts.limit, "limit", opts.limit, "maximum messages")
 	fs.IntVar(&opts.count, "count", opts.count, "message increment")
 	fs.StringVar(&opts.query, "query", "", "search text")
+	fs.Var(&opts.fields, "field", "search field: from,to,cc,subject,body,text,date,attachment (repeatable or comma-separated)")
+	fs.StringVar(&opts.from, "from", "", "search sender")
+	fs.StringVar(&opts.toQuery, "to-contains", "", "search recipient")
+	fs.StringVar(&opts.ccQuery, "cc-contains", "", "search cc")
+	fs.StringVar(&opts.subjectQuery, "subject-contains", "", "search subject")
+	fs.StringVar(&opts.bodyQuery, "body-contains", "", "search body")
+	fs.StringVar(&opts.since, "since", "", "search since date YYYY-MM-DD")
+	fs.StringVar(&opts.before, "before", "", "search before date YYYY-MM-DD")
 	fs.UintVar(&opts.uid, "uid", 0, "message uid")
 	fs.StringVar(&opts.accountID, "account", "", "account id, name or user")
 	fs.StringVar(&opts.mailbox, "mailbox", "", "folder name")
@@ -124,6 +157,10 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 	fs.StringVar(&opts.id, "id", "", "account id")
 	fs.StringVar(&opts.dbPath, "db-path", "", "account sqlite path")
 	fs.IntVar(&opts.previewBytes, "preview-bytes", r.cfg.PreviewBytes, "preview byte limit")
+	fs.StringVar(&opts.authType, "auth", registry.AuthPassword, "auth type: password or oauth2")
+	fs.StringVar(&opts.oauthProvider, "oauth-provider", "", "oauth provider: google")
+	fs.StringVar(&opts.oauthClientID, "oauth-client-id", "", "oauth client id")
+	fs.StringVar(&opts.provider, "provider", "", "account preset: gmail")
 	fs.StringVar(&opts.uids, "uids", "", "comma-separated message uids")
 	fs.StringVar(&opts.to, "to", "", "recipient addresses")
 	fs.StringVar(&opts.cc, "cc", "", "carbon-copy addresses")
@@ -137,26 +174,52 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 	fs.Var(&opts.attachments, "attachment", "attachment file path (repeatable)")
 	fs.StringVar(&opts.kind, "kind", mail.DraftReply, "compose kind: reply, reply_all or redirect")
 	fs.BoolVar(&opts.read, "read", true, "read state for read-many")
+	fs.BoolVar(&opts.remote, "remote", false, "query the IMAP server and bypass the local message cache")
+	fs.StringVar(&opts.memoryScope, "scope", "", "memory scope: general, account or folder")
+	fs.StringVar(&opts.memoryTopic, "topic", "", "memory topic key used for conflict checks")
+	fs.StringVar(&opts.resolve, "resolve", "", "memory conflict resolution: new, existing, both, specific-wins or general-wins")
+	fs.StringVar(&opts.description, "description", "", "custom tool description")
+	fs.StringVar(&opts.scriptFile, "script-file", "", "path to the custom tool script")
 	if err := fs.Parse(parseArgs); err != nil {
 		return 2
 	}
 	if opts.format != "json" && opts.format != "ndjson" {
 		return r.fail("json", "usage", "format must be json or ndjson")
 	}
+	debug.Info("cli", "parsed cmd=%s action=%s account=%s mailbox=%s uid=%d limit=%d count=%d query_set=%t", cmd, action, opts.accountID, opts.mailbox, opts.uid, opts.limit, opts.count, strings.TrimSpace(opts.query) != "" || len(opts.fields) > 0 || opts.from != "" || opts.subjectQuery != "" || opts.bodyQuery != "")
 
 	if cmd == "status" {
-		return r.runStatus(opts)
+		code := r.runStatus(opts)
+		debug.Info("cli", "done cmd=%s code=%d elapsed=%s", cmd, code, time.Since(start).Round(time.Millisecond))
+		return code
 	}
 	if cmd == "accounts" {
-		return r.runAccounts(ctx, opts, action)
+		code := r.runAccounts(ctx, opts, action)
+		debug.Info("cli", "done cmd=%s action=%s code=%d elapsed=%s", cmd, action, code, time.Since(start).Round(time.Millisecond))
+		return code
 	}
 	if cmd == "blacklist" {
-		return r.runBlacklist(ctx, opts, action, fs.Args())
+		code := r.runBlacklist(ctx, opts, action, fs.Args())
+		debug.Info("cli", "done cmd=%s action=%s code=%d elapsed=%s", cmd, action, code, time.Since(start).Round(time.Millisecond))
+		return code
 	}
 	if cmd == "contacts" {
-		return r.runContacts(ctx, opts, action, fs.Args())
+		code := r.runContacts(ctx, opts, action, fs.Args())
+		debug.Info("cli", "done cmd=%s code=%d elapsed=%s", cmd, code, time.Since(start).Round(time.Millisecond))
+		return code
+	}
+	if cmd == "memory" {
+		code := r.runMemory(ctx, opts, action, fs.Args())
+		debug.Info("cli", "done cmd=%s action=%s code=%d elapsed=%s", cmd, action, code, time.Since(start).Round(time.Millisecond))
+		return code
+	}
+	if cmd == "tools" {
+		code := r.runTools(ctx, opts, action, fs.Args())
+		debug.Info("cli", "done cmd=%s action=%s code=%d elapsed=%s", cmd, action, code, time.Since(start).Round(time.Millisecond))
+		return code
 	}
 	if code, ok := r.runAction(ctx, cmd, opts, fs.Args()); ok {
+		debug.Info("cli", "done cmd=%s code=%d elapsed=%s", cmd, code, time.Since(start).Round(time.Millisecond))
 		return code
 	}
 	if opts.limit < 1 || opts.limit > config.MaxLimit {
@@ -169,36 +232,62 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 	env := r.withManager(ctx, opts, func(ctx context.Context, mgr *mail.Manager, key mail.FolderKey) Envelope {
 		switch cmd {
 		case "list":
-			messages, err := mgr.Refresh(ctx, key)
+			var messages []mail.Message
+			var err error
+			if opts.remote {
+				messages, err = mgr.RemoteList(ctx, key)
+			} else {
+				messages, err = mgr.Refresh(ctx, key)
+			}
 			if err != nil {
 				return errorEnvelope("imap", err)
 			}
 			return Envelope{OK: true, Data: messages}
 		case "more":
-			messages, err := mgr.More(ctx, key, opts.count)
+			var messages []mail.Message
+			var err error
+			if opts.remote {
+				messages, err = mgr.RemoteMore(ctx, key, opts.count)
+			} else {
+				messages, err = mgr.More(ctx, key, opts.count)
+			}
 			if err != nil {
 				return errorEnvelope("imap", err)
 			}
 			return Envelope{OK: true, Data: messages}
 		case "search":
-			if _, err := mgr.Refresh(ctx, key); err != nil {
-				return errorEnvelope("imap", err)
-			}
 			q := strings.TrimSpace(opts.query)
 			if q == "" && len(fs.Args()) > 0 {
 				q = strings.Join(fs.Args(), " ")
 			}
-			if q == "" {
-				return Envelope{OK: false, Error: &Error{Code: "usage", Message: "search needs --query TEXT"}}
+			fields, err := mail.ParseSearchFields(opts.fields)
+			if err != nil {
+				return Envelope{OK: false, Error: &Error{Code: "usage", Message: err.Error()}}
 			}
-			messages, err := mgr.Search(ctx, key, q)
+			query := mail.SearchQuery{
+				Fields:  fields,
+				Text:    q,
+				From:    strings.TrimSpace(opts.from),
+				To:      strings.TrimSpace(opts.toQuery),
+				CC:      strings.TrimSpace(opts.ccQuery),
+				Subject: strings.TrimSpace(opts.subjectQuery),
+				Body:    strings.TrimSpace(opts.bodyQuery),
+				Since:   strings.TrimSpace(opts.since),
+				Before:  strings.TrimSpace(opts.before),
+			}
+			if query.Empty() {
+				return Envelope{OK: false, Error: &Error{Code: "usage", Message: "search needs --query TEXT and/or field filters"}}
+			}
+			messages, err := mgr.SearchMessages(ctx, key, query)
 			if err != nil {
 				return errorEnvelope("imap", err)
 			}
 			return Envelope{OK: true, Data: messages}
 		case "show":
-			if _, err := mgr.Refresh(ctx, key); err != nil {
-				return errorEnvelope("imap", err)
+			if !opts.remote {
+				if _, err := mgr.Refresh(ctx, key); err != nil {
+					return errorEnvelope("imap", err)
+				}
 			}
 			id := opts.uid
 			if id == 0 && len(fs.Args()) > 0 {
@@ -211,7 +300,13 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 			if id == 0 {
 				return Envelope{OK: false, Error: &Error{Code: "usage", Message: "show needs --uid N"}}
 			}
-			detail, err := mgr.Show(ctx, key, uint32(id))
+			var detail mail.Detail
+			var err error
+			if opts.remote {
+				detail, err = mgr.RemoteShow(ctx, key, uint32(id))
+			} else {
+				detail, err = mgr.Show(ctx, key, uint32(id))
+			}
 			if err != nil {
 				return errorEnvelope("not_found", err)
 			}
@@ -234,7 +329,9 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 		}
 		return Envelope{OK: false, Error: &Error{Code: "usage", Message: "unsupported command"}}
 	})
-	return r.write(opts.format, env)
+	code := r.write(opts.format, env)
+	debug.Info("cli", "done cmd=%s code=%d elapsed=%s", cmd, code, time.Since(start).Round(time.Millisecond))
+	return code
 }
 
 func (r *Runner) defaultOptions() options {
@@ -254,22 +351,37 @@ func (r *Runner) defaultOptions() options {
 }
 
 func (r *Runner) runStatus(opts options) int {
-	ready, err := secret.Exists(r.cfg.User)
+	boot, err := app.Start(context.Background(), r.cfg)
 	if err != nil {
-		return r.fail(opts.format, "auth", err.Error())
+		return r.fail(opts.format, "config", err.Error())
+	}
+	defer boot.Close()
+	account := boot.Accounts[0]
+	for _, a := range boot.Accounts {
+		if a.ID == registry.AccountID(r.cfg.User, r.cfg.Host) || strings.EqualFold(a.User, r.cfg.User) {
+			account = a
+			break
+		}
+	}
+	ready := false
+	switch account.AuthType {
+	case registry.AuthOAuth2:
+		ready = secret.RefreshTokenExists(account.ID)
+	default:
+		ready, _ = secret.PasswordExists(account.ID, account.KeyringAccount)
 	}
 	status := mail.Status{
-		AccountID:     registry.AccountID(r.cfg.User, r.cfg.Host),
-		AccountName:   r.cfg.User,
-		Host:          r.cfg.Host,
-		User:          r.cfg.User,
-		Mailbox:       r.cfg.Mailbox,
-		Security:      r.cfg.Security,
+		AccountID:     account.ID,
+		AccountName:   account.Name,
+		Host:          account.Host,
+		User:          account.User,
+		Mailbox:       account.DefaultMailbox,
+		Security:      account.Security,
 		ConfigDir:     r.cfg.Dir,
 		BlacklistPath: r.cfg.BlacklistPath(),
 		DBPath:        r.cfg.DBPath(),
 		CentralDBPath: r.cfg.CentralDBPath(),
-		AccountDBPath: r.cfg.DBPath(),
+		AccountDBPath: account.DBPath,
 		PasswordReady: ready,
 	}
 	return r.write(opts.format, Envelope{OK: true, Data: status})
@@ -313,21 +425,72 @@ func (r *Runner) runAccounts(ctx context.Context, opts options, action string) i
 }
 
 func (r *Runner) accountFromOptions(opts options) (registry.Account, error) {
+	provider := strings.ToLower(strings.TrimSpace(opts.provider))
+	authType := strings.ToLower(strings.TrimSpace(opts.authType))
+	if authType == "" {
+		authType = registry.AuthPassword
+	}
+	oauthProvider := strings.ToLower(strings.TrimSpace(opts.oauthProvider))
 	host := strings.TrimSpace(opts.host)
 	user := strings.TrimSpace(opts.user)
-	if host == "" || user == "" {
-		return registry.Account{}, fmt.Errorf("accounts add needs --host and --user")
-	}
+	port := opts.port
 	security := strings.ToLower(strings.TrimSpace(opts.security))
+	smtpHost := strings.TrimSpace(opts.smtpHost)
+	smtpPort := opts.smtpPort
+	smtpSecurity := strings.ToLower(strings.TrimSpace(opts.smtpSecurity))
+	smtpUser := strings.TrimSpace(opts.smtpUser)
+	name := strings.TrimSpace(opts.name)
+
+	if provider == "gmail" {
+		if host == "" || host == r.cfg.Host {
+			host = "imap.gmail.com"
+		}
+		if port == 0 || port == r.cfg.Port {
+			port = 993
+		}
+		if security == "" || security == r.cfg.Security {
+			security = config.SecurityTLS
+		}
+		if smtpHost == "" || smtpHost == r.cfg.SMTPHost {
+			smtpHost = "smtp.gmail.com"
+		}
+		if smtpPort == 0 || smtpPort == r.cfg.SMTPPort {
+			smtpPort = 587
+		}
+		if smtpSecurity == "" || smtpSecurity == r.cfg.SMTPSecurity {
+			smtpSecurity = config.SecurityStartTLS
+		}
+		if name == "" {
+			name = "Gmail"
+		}
+		if oauthProvider == "" {
+			oauthProvider = registry.OAuthGoogle
+		}
+	}
+	if smtpUser == "" {
+		smtpUser = user
+	}
+
+	if host == "" || user == "" {
+		return registry.Account{}, fmt.Errorf("accounts add needs --host and --user (or --provider gmail --user)")
+	}
+	if port < 1 || port > 65535 {
+		return registry.Account{}, fmt.Errorf("port must be between 1 and 65535")
+	}
 	if security != config.SecurityTLS && security != config.SecurityStartTLS {
 		return registry.Account{}, fmt.Errorf("security must be tls or starttls")
 	}
-	smtpSecurity := strings.ToLower(strings.TrimSpace(opts.smtpSecurity))
 	if smtpSecurity != config.SecurityTLS && smtpSecurity != config.SecurityStartTLS {
 		return registry.Account{}, fmt.Errorf("smtp-security must be tls or starttls")
 	}
-	if opts.smtpPort < 1 || opts.smtpPort > 65535 {
+	if smtpPort < 1 || smtpPort > 65535 {
 		return registry.Account{}, fmt.Errorf("smtp-port must be between 1 and 65535")
+	}
+	if authType != registry.AuthPassword && authType != registry.AuthOAuth2 {
+		return registry.Account{}, fmt.Errorf("auth must be password or oauth2")
+	}
+	if authType == registry.AuthOAuth2 && oauthProvider == "" {
+		oauthProvider = registry.OAuthGoogle
 	}
 	id := strings.TrimSpace(opts.id)
 	if id == "" {
@@ -337,7 +500,6 @@ func (r *Runner) accountFromOptions(opts options) (registry.Account, error) {
 	if dbPath == "" {
 		dbPath = registry.AccountDBPath(r.cfg.AccountDBDir(), id)
 	}
-	name := strings.TrimSpace(opts.name)
 	if name == "" {
 		name = user
 	}
@@ -345,19 +507,22 @@ func (r *Runner) accountFromOptions(opts options) (registry.Account, error) {
 		ID:             id,
 		Name:           name,
 		Host:           host,
-		Port:           opts.port,
+		Port:           port,
 		User:           user,
 		Security:       security,
-		SMTPHost:       strings.TrimSpace(opts.smtpHost),
-		SMTPPort:       opts.smtpPort,
+		SMTPHost:       smtpHost,
+		SMTPPort:       smtpPort,
 		SMTPSecurity:   smtpSecurity,
-		SMTPUser:       strings.TrimSpace(opts.smtpUser),
+		SMTPUser:       smtpUser,
 		DefaultMailbox: config.DefaultMailbox,
 		KeyringAccount: user,
 		DBPath:         dbPath,
 		Limit:          opts.limit,
 		PreviewBytes:   opts.previewBytes,
 		Enabled:        true,
+		AuthType:       authType,
+		OAuthProvider:  oauthProvider,
+		OAuthClientID:  strings.TrimSpace(opts.oauthClientID),
 	}, nil
 }
 
@@ -445,6 +610,228 @@ func (r *Runner) runContacts(ctx context.Context, opts options, action string, a
 		}
 	})
 	return r.write(opts.format, env)
+}
+
+func (r *Runner) runMemory(ctx context.Context, opts options, action string, args []string) int {
+	env := r.withRegistry(ctx, func(reg *registry.DB) Envelope {
+		value := func(index int) string {
+			if index < len(args) {
+				return strings.TrimSpace(args[index])
+			}
+			return ""
+		}
+		switch action {
+		case "list":
+			memories, err := reg.Memories(ctx)
+			if err != nil {
+				return errorEnvelope("database", err)
+			}
+			return Envelope{OK: true, Data: memories}
+		case "search":
+			query := strings.TrimSpace(opts.query)
+			if query == "" {
+				query = value(0)
+			}
+			memories, err := reg.Memories(ctx)
+			if err != nil {
+				return errorEnvelope("database", err)
+			}
+			needle := strings.ToLower(query)
+			matches := make([]registry.Memory, 0)
+			for _, m := range memories {
+				if needle == "" || strings.Contains(strings.ToLower(m.Text), needle) || strings.Contains(strings.ToLower(m.Topic), needle) {
+					matches = append(matches, m)
+				}
+			}
+			return Envelope{OK: true, Data: matches}
+		case "add":
+			text := strings.TrimSpace(opts.query)
+			if text == "" {
+				text = strings.Join(args, " ")
+			}
+			text = strings.TrimSpace(text)
+			if text == "" {
+				return usageError(fmt.Errorf("memory add needs text (--query TEXT or trailing words)"))
+			}
+			accountID, err := r.resolveAccountID(ctx, reg, opts.accountID)
+			if err != nil {
+				return errorEnvelope("database", err)
+			}
+			m := registry.Memory{
+				Scope:     opts.memoryScope,
+				AccountID: accountID,
+				Folder:    opts.mailbox,
+				Kind:      memoryKind(opts.kind),
+				Topic:     strings.TrimSpace(opts.memoryTopic),
+				Text:      text,
+				Source:    "user_request",
+			}
+			result, err := reg.AddMemory(ctx, m, strings.TrimSpace(opts.resolve))
+			if err != nil {
+				return errorEnvelope("usage", err)
+			}
+			if !result.Saved {
+				return Envelope{OK: false, Data: result, Error: &Error{Code: "conflict", Message: "memory conflicts with existing memory; ask the user and retry with --resolve"}}
+			}
+			return Envelope{OK: true, Data: result}
+		case "check":
+			text := strings.TrimSpace(opts.query)
+			if text == "" {
+				text = strings.Join(args, " ")
+			}
+			accountID, err := r.resolveAccountID(ctx, reg, opts.accountID)
+			if err != nil {
+				return errorEnvelope("database", err)
+			}
+			conflicts, err := reg.CheckMemoryConflicts(ctx, registry.Memory{
+				Scope: opts.memoryScope, AccountID: accountID, Folder: opts.mailbox,
+				Kind: memoryKind(opts.kind), Topic: strings.TrimSpace(opts.memoryTopic), Text: strings.TrimSpace(text),
+			})
+			if err != nil {
+				return errorEnvelope("usage", err)
+			}
+			return Envelope{OK: true, Data: map[string]any{"conflicts": conflicts}}
+		case "remove", "delete":
+			raw := value(0)
+			if raw == "" {
+				raw = strings.TrimSpace(opts.id)
+			}
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || id <= 0 {
+				return usageError(fmt.Errorf("memory remove needs a numeric id"))
+			}
+			if err := reg.RemoveMemory(ctx, id); err != nil {
+				return errorEnvelope("database", err)
+			}
+			return Envelope{OK: true, Data: map[string]any{"id": id}}
+		default:
+			return Envelope{OK: false, Error: &Error{Code: "usage", Message: "memory needs add, remove, list, search or check"}}
+		}
+	})
+	return r.write(opts.format, env)
+}
+
+func (r *Runner) runTools(ctx context.Context, opts options, action string, args []string) int {
+	env := r.withRegistry(ctx, func(reg *registry.DB) Envelope {
+		value := func(index int) string {
+			if index < len(args) {
+				return strings.TrimSpace(args[index])
+			}
+			return ""
+		}
+		switch action {
+		case "list":
+			tools, err := reg.CustomTools(ctx)
+			if err != nil {
+				return errorEnvelope("database", err)
+			}
+			return Envelope{OK: true, Data: tools}
+		case "create":
+			name := strings.TrimSpace(opts.name)
+			if name == "" {
+				name = value(0)
+			}
+			source := strings.TrimSpace(opts.scriptFile)
+			if name == "" || source == "" {
+				return usageError(fmt.Errorf("tools create needs --name NAME and --script-file PATH"))
+			}
+			if _, exists, err := reg.CustomTool(ctx, name); err != nil {
+				return errorEnvelope("database", err)
+			} else if exists {
+				return errorEnvelope("usage", fmt.Errorf("tool %q already exists and cannot be changed", name))
+			}
+			data, err := os.ReadFile(source)
+			if err != nil {
+				return errorEnvelope("usage", err)
+			}
+			if err := os.MkdirAll(r.cfg.ToolsDir(), 0o700); err != nil {
+				return errorEnvelope("config", err)
+			}
+			dest := filepath.Join(r.cfg.ToolsDir(), name)
+			file, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+			if err != nil {
+				return errorEnvelope("usage", err)
+			}
+			if _, err := file.Write(data); err != nil {
+				file.Close()
+				_ = os.Remove(dest)
+				return errorEnvelope("usage", err)
+			}
+			if err := file.Close(); err != nil {
+				_ = os.Remove(dest)
+				return errorEnvelope("usage", err)
+			}
+			tool, err := reg.AddCustomTool(ctx, registry.CustomTool{
+				Name: name, Description: opts.description, ScriptPath: dest, Enabled: true,
+			})
+			if err != nil {
+				_ = os.Remove(dest)
+				return errorEnvelope("usage", err)
+			}
+			return Envelope{OK: true, Data: tool}
+		case "enable", "disable":
+			name := strings.TrimSpace(opts.name)
+			if name == "" {
+				name = value(0)
+			}
+			if name == "" {
+				return usageError(fmt.Errorf("tools %s needs a tool name", action))
+			}
+			if err := reg.SetCustomToolEnabled(ctx, name, action == "enable"); err != nil {
+				return errorEnvelope("usage", err)
+			}
+			return Envelope{OK: true, Data: map[string]any{"name": name, "enabled": action == "enable"}}
+		case "remove", "delete":
+			name := strings.TrimSpace(opts.name)
+			if name == "" {
+				name = value(0)
+			}
+			if name == "" {
+				return usageError(fmt.Errorf("tools remove needs a tool name"))
+			}
+			tool, found, err := reg.CustomTool(ctx, name)
+			if err != nil {
+				return errorEnvelope("database", err)
+			}
+			if err := reg.RemoveCustomTool(ctx, name); err != nil {
+				return errorEnvelope("usage", err)
+			}
+			if found && strings.TrimSpace(tool.ScriptPath) != "" {
+				_ = os.Remove(tool.ScriptPath)
+			}
+			return Envelope{OK: true, Data: map[string]any{"name": name}}
+		default:
+			return Envelope{OK: false, Error: &Error{Code: "usage", Message: "tools needs create, list, enable, disable or remove"}}
+		}
+	})
+	return r.write(opts.format, env)
+}
+
+func (r *Runner) resolveAccountID(ctx context.Context, reg *registry.DB, needle string) (string, error) {
+	needle = strings.TrimSpace(needle)
+	if needle == "" {
+		return "", nil
+	}
+	accounts, err := reg.ListAccounts(ctx, false)
+	if err != nil {
+		return needle, err
+	}
+	lower := strings.ToLower(needle)
+	for _, a := range accounts {
+		if strings.ToLower(a.ID) == lower || strings.ToLower(a.Name) == lower || strings.ToLower(a.User) == lower {
+			return a.ID, nil
+		}
+	}
+	return needle, nil
+}
+
+func memoryKind(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "fact", "rule", "preference":
+		return strings.TrimSpace(raw)
+	default:
+		return "preference"
+	}
 }
 
 func (r *Runner) withRegistry(ctx context.Context, fn func(*registry.DB) Envelope) Envelope {

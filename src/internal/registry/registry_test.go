@@ -52,6 +52,7 @@ func TestRegistryPersistsAccountsFoldersAndBlacklist(t *testing.T) {
 	if err := reg.SetFolderSyncState(ctx, first.ID, "INBOX", FolderSyncState{
 		UIDValidity:  7,
 		UIDCount:     11,
+		FetchedCount: 9,
 		LastSyncedAt: 123,
 	}); err != nil {
 		t.Fatal(err)
@@ -86,7 +87,7 @@ func TestRegistryPersistsAccountsFoldersAndBlacklist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if inbox.UIDValidity != 7 || inbox.UIDCount != 11 || inbox.LastSyncedAt != 123 {
+	if inbox.UIDValidity != 7 || inbox.UIDCount != 11 || inbox.FetchedCount != 9 || inbox.LastSyncedAt != 123 {
 		t.Fatalf("unexpected folder state %#v", inbox)
 	}
 	group, err := reg.GetFolder(ctx, first.ID, "Group")
@@ -156,7 +157,7 @@ func TestAccountIdentityAndPaths(t *testing.T) {
 	if id != again {
 		t.Fatalf("account id is not stable: %q != %q", id, again)
 	}
-	path := AccountDBPath("/tmp/merhab-mail", id)
+	path := AccountDBPath("/tmp/merhab-mail/accounts", id)
 	if want := "/tmp/merhab-mail/accounts/" + id + ".db"; path != want {
 		t.Fatalf("path = %q, want %q", path, want)
 	}

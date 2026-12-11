@@ -78,4 +78,7 @@ func TestUsageCoversAgentActions(t *testing.T) {
 	if !strings.Contains(usage, "--attachment PATH") {
 		t.Fatal("usage missing --attachment PATH")
 	}
+	if !strings.Contains(usage, "--remote") {
+		t.Fatal("usage missing --remote")
+	}
 }

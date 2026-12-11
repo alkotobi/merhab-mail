@@ -5,12 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
+	"merhabmail/internal/config"
 	"merhabmail/internal/mail"
+	"merhabmail/internal/registry"
+	"merhabmail/internal/secret"
 )
 
 type handler func(context.Context, json.RawMessage) (any, error)
@@ -57,7 +62,11 @@ func (b *Bridge) handlers() map[string]handler {
 			if err != nil {
 				return nil, err
 			}
-			return map[string]bool{"started": true}, b.mgr.FetchAll(ctx, p.Key())
+			err = b.mgr.FetchAllInteractive(ctx, p.Key())
+			if err == mail.ErrSyncPreempted {
+				err = nil
+			}
+			return map[string]bool{"started": true}, err
 		},
 		MethodAttachmentDownload: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var p AttachmentDownloadParams
@@ -255,6 +264,43 @@ func (b *Bridge) handlers() map[string]handler {
 		MethodAccounts: func(ctx context.Context, _ json.RawMessage) (any, error) {
 			return b.mgr.Accounts(ctx)
 		},
+		MethodAccountsAdd: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var p AccountAddParams
+			if err := decode(raw, &p); err != nil {
+				return nil, err
+			}
+			return b.addAccount(ctx, p)
+		},
+		MethodAccountsRemove: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var p AccountRemoveParams
+			if err := decode(raw, &p); err != nil {
+				return nil, err
+			}
+			return b.removeAccount(ctx, p.AccountID)
+		},
+		MethodAccountsUpdate: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var p AccountUpdateParams
+			if err := decode(raw, &p); err != nil {
+				return nil, err
+			}
+			return b.updateAccount(ctx, p)
+		},
+		MethodAccountsSetPass: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var p AccountSetPasswordParams
+			if err := decode(raw, &p); err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(p.AccountID) == "" {
+				return nil, fmt.Errorf("account_id is required")
+			}
+			if strings.TrimSpace(p.Password) == "" {
+				return nil, fmt.Errorf("password is required")
+			}
+			if err := secret.StorePassword(strings.TrimSpace(p.AccountID), p.Password); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true}, nil
+		},
 		MethodStats: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			p, err := decodeFolder(raw)
 			if err != nil {
@@ -297,7 +343,10 @@ func (b *Bridge) handlers() map[string]handler {
 			if err := decode(raw, &p); err != nil {
 				return nil, err
 			}
-			return b.mgr.RemoveContact(ctx, p.Email)
+			if err := b.mgr.RemoveContact(ctx, p.Email); err != nil {
+				return nil, err
+			}
+			return map[string]bool{"removed": true}, nil
 		},
 		MethodContactSearch: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var p ContactParams
@@ -336,6 +385,76 @@ func (b *Bridge) handlers() map[string]handler {
 			b.agent.Reset()
 			return map[string]bool{"reset": true}, nil
 		},
+		MethodAgentAnswer: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var p AgentAnswerParams
+			if err := decode(raw, &p); err != nil {
+				return nil, err
+			}
+			if b.agent == nil {
+				return nil, fmt.Errorf("agent is not available")
+			}
+			if err := b.agent.AnswerQuestion(ctx, p.ID, p.Answers); err != nil {
+				return nil, err
+			}
+			return map[string]bool{"answered": true}, nil
+		},
+		MethodAgentQuestionSkip: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var p AgentQuestionSkipParams
+			if err := decode(raw, &p); err != nil {
+				return nil, err
+			}
+			if b.agent == nil {
+				return nil, fmt.Errorf("agent is not available")
+			}
+			if err := b.agent.RejectQuestion(ctx, p.ID); err != nil {
+				return nil, err
+			}
+			return map[string]bool{"rejected": true}, nil
+		},
+		MethodAgentPermission: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var p AgentPermissionParams
+			if err := decode(raw, &p); err != nil {
+				return nil, err
+			}
+			if b.agent == nil {
+				return nil, fmt.Errorf("agent is not available")
+			}
+			if err := b.agent.ReplyPermission(ctx, p.SessionID, p.ID, p.Response); err != nil {
+				return nil, err
+			}
+			return map[string]bool{"answered": true}, nil
+		},
+		MethodToolsList: func(ctx context.Context, _ json.RawMessage) (any, error) {
+			return b.mgr.Registry().CustomTools(ctx)
+		},
+		MethodToolsToggle: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var p ToolToggleParams
+			if err := decode(raw, &p); err != nil {
+				return nil, err
+			}
+			if err := b.mgr.Registry().SetCustomToolEnabled(ctx, p.Name, p.Enabled); err != nil {
+				return nil, err
+			}
+			return map[string]any{"name": p.Name, "enabled": p.Enabled}, nil
+		},
+		MethodToolsRemove: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var p ToolNameParams
+			if err := decode(raw, &p); err != nil {
+				return nil, err
+			}
+			reg := b.mgr.Registry()
+			tool, found, err := reg.CustomTool(ctx, p.Name)
+			if err != nil {
+				return nil, err
+			}
+			if err := reg.RemoveCustomTool(ctx, p.Name); err != nil {
+				return nil, err
+			}
+			if found && strings.TrimSpace(tool.ScriptPath) != "" {
+				_ = os.Remove(tool.ScriptPath)
+			}
+			return map[string]any{"name": p.Name}, nil
+		},
 	}
 }
 
@@ -360,6 +479,175 @@ func (b *Bridge) folderUID(key mail.FolderKey, uid uint32) map[string]any {
 		"mailbox":    key.Mailbox,
 		"uid":        uid,
 	}
+}
+
+func (b *Bridge) reloadAfterAccounts(ctx context.Context) error {
+	if b.mgr == nil {
+		return fmt.Errorf("manager is not ready")
+	}
+	if err := b.mgr.Reload(ctx); err != nil {
+		return err
+	}
+	if folders, err := b.mgr.Folders(ctx); err == nil {
+		b.notify("mail.folders.changed", folders)
+	}
+	b.notify("app.ready", b.mgr.Status())
+	return nil
+}
+
+func (b *Bridge) addAccount(ctx context.Context, p AccountAddParams) (any, error) {
+	if b.mgr == nil {
+		return nil, fmt.Errorf("manager is not ready")
+	}
+	reg := b.mgr.Registry()
+	if reg == nil {
+		return nil, fmt.Errorf("registry is not ready")
+	}
+	provider := strings.ToLower(strings.TrimSpace(p.Provider))
+	user := strings.TrimSpace(p.User)
+	pass := p.Password
+	if user == "" {
+		return nil, fmt.Errorf("username is required")
+	}
+	if strings.TrimSpace(pass) == "" {
+		return nil, fmt.Errorf("password is required")
+	}
+	host := ""
+	port := 993
+	sec := config.SecurityTLS
+	smtpHost := ""
+	smtpPort := 587
+	smtpSec := config.SecurityStartTLS
+	name := strings.TrimSpace(p.Name)
+	switch provider {
+	case "merhab", "mail.merhab.com", "merhab.com":
+		host = config.DefaultHost
+		port = config.DefaultPort
+		sec = config.SecurityTLS
+		smtpHost = config.DefaultHost
+		smtpPort = config.DefaultSMTPPort
+		smtpSec = config.SecurityStartTLS
+		if name == "" {
+			name = user
+		}
+	case "gmail":
+		host = "imap.gmail.com"
+		port = 993
+		sec = config.SecurityTLS
+		smtpHost = "smtp.gmail.com"
+		smtpPort = 587
+		smtpSec = config.SecurityStartTLS
+		if name == "" {
+			name = "Gmail"
+		}
+	default:
+		return nil, fmt.Errorf("provider must be merhab or gmail")
+	}
+	id := registry.AccountID(user, host)
+	st := b.mgr.Status()
+	cfgDir := st.ConfigDir
+	if cfgDir == "" {
+		return nil, fmt.Errorf("config dir is empty")
+	}
+	accDir := filepath.Join(cfgDir, "accounts")
+	_ = os.MkdirAll(accDir, 0o700)
+	dbPath := registry.AccountDBPath(accDir, id)
+	acc := registry.Account{
+		ID:             id,
+		Name:           name,
+		Host:           host,
+		Port:           port,
+		User:           user,
+		Security:       sec,
+		SMTPHost:       smtpHost,
+		SMTPPort:       smtpPort,
+		SMTPSecurity:   smtpSec,
+		SMTPUser:       user,
+		DefaultMailbox: config.DefaultMailbox,
+		KeyringAccount: user,
+		DBPath:         dbPath,
+		Limit:          config.DefaultLimit,
+		PreviewBytes:   config.DefaultPreview,
+		Enabled:        true,
+		AuthType:       registry.AuthPassword,
+	}
+	created, err := reg.UpsertAccount(ctx, acc)
+	if err != nil {
+		return nil, err
+	}
+	if err := secret.StorePassword(id, pass); err != nil {
+		_ = reg.DeleteAccount(ctx, id)
+		return nil, err
+	}
+	if err := b.reloadAfterAccounts(ctx); err != nil {
+		return created, nil
+	}
+	return created, nil
+}
+
+func (b *Bridge) removeAccount(ctx context.Context, accountID string) (any, error) {
+	if b.mgr == nil {
+		return nil, fmt.Errorf("manager is not ready")
+	}
+	reg := b.mgr.Registry()
+	if reg == nil {
+		return nil, fmt.Errorf("registry is not ready")
+	}
+	id := strings.TrimSpace(accountID)
+	if id == "" {
+		return nil, fmt.Errorf("account_id is required")
+	}
+	acc, err := reg.GetAccount(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := reg.DeleteAccount(ctx, id); err != nil {
+		return nil, err
+	}
+	// delete db files
+	if strings.TrimSpace(acc.DBPath) != "" {
+		_ = os.Remove(acc.DBPath)
+		_ = os.Remove(acc.DBPath + "-wal")
+		_ = os.Remove(acc.DBPath + "-shm")
+	}
+	_ = secret.DeletePassword(acc.ID, acc.KeyringAccount)
+	_ = secret.DeleteRefreshToken(acc.ID)
+	if err := b.reloadAfterAccounts(ctx); err != nil {
+		return map[string]any{"deleted": true, "reload_error": err.Error()}, nil
+	}
+	return map[string]any{"deleted": true}, nil
+}
+
+func (b *Bridge) updateAccount(ctx context.Context, p AccountUpdateParams) (any, error) {
+	if b.mgr == nil {
+		return nil, fmt.Errorf("manager is not ready")
+	}
+	reg := b.mgr.Registry()
+	if reg == nil {
+		return nil, fmt.Errorf("registry is not ready")
+	}
+	id := strings.TrimSpace(p.AccountID)
+	if id == "" {
+		return nil, fmt.Errorf("account_id is required")
+	}
+	acc, err := reg.GetAccount(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.Name) != "" {
+		acc.Name = strings.TrimSpace(p.Name)
+	}
+	if strings.TrimSpace(p.DefaultMailbox) != "" {
+		acc.DefaultMailbox = strings.TrimSpace(p.DefaultMailbox)
+	}
+	updated, err := reg.UpsertAccount(ctx, acc)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.reloadAfterAccounts(ctx); err != nil {
+		return updated, nil
+	}
+	return updated, nil
 }
 
 func (b *Bridge) notifyChanged(key mail.FolderKey) {

@@ -24,23 +24,30 @@ import (
 
 func main() {
 	runtime.LockOSThread()
-	debug.Log("main", "starting")
+	debug.Init("mailgui")
+	debug.SetWriter(os.Stdout)
+	debug.Info("main", "starting pid=%d go=%s", os.Getpid(), runtime.Version())
 
 	cfg, err := config.Load()
 	if err != nil {
 		die(err)
 	}
+	debug.Info("main", "config loaded dir=%s central_db=%s poll_seconds=%d limit=%d preview_bytes=%d", cfg.Dir, cfg.CentralDBPath(), cfg.PollSeconds, cfg.Limit, cfg.PreviewBytes)
 	ctx, cancel := context.WithCancel(context.Background())
 	boot, err := app.Start(ctx, cfg)
 	if err != nil {
 		cancel()
 		die(err)
 	}
+	debug.Info("main", "bootstrap done accounts=%d", len(boot.Accounts))
 	mgr := mail.NewManager(ctx, boot.Registry, boot.Blacklist, app.DialSource, cfg.Limit, cfg.PreviewBytes)
 	if err := mgr.QuickLoad(ctx); err != nil {
-		debug.Log("main", "manager load failed: %v", err)
+		debug.Error("main", "manager quick load failed: %v", err)
+	} else {
+		debug.Info("main", "manager quick load complete")
 	}
-	mgr.StartSyncWorkers(2)
+	mgr.StartSyncWorkers(3)
+	debug.Info("main", "sync workers started count=3")
 
 	ui, err := uiserver.New(static.FS)
 	if err != nil {
@@ -49,6 +56,7 @@ func main() {
 		cancel()
 		die(err)
 	}
+	debug.Info("main", "ui server listening port=%d", ui.Port())
 	nativeApp, err := nativeview.NewApp()
 	if err != nil {
 		_ = ui.Close()
@@ -72,6 +80,7 @@ func main() {
 		cancel()
 		die(err)
 	}
+	debug.Info("main", "window created")
 
 	emitter := bridge.NewEmitter(win)
 	br := bridge.New(ctx, mgr, emitter)
@@ -87,6 +96,7 @@ func main() {
 		cancel()
 		die(err)
 	}
+	debug.Info("main", "control endpoint written port=%d", ui.Port())
 	projectDir := cfg.AgentDir
 	if strings.TrimSpace(projectDir) == "" {
 		if exe, err := os.Executable(); err == nil {
@@ -101,15 +111,25 @@ func main() {
 		}
 	}
 	assistant := agent.New(ctx, cfg.OpenCodeBin, projectDir, cfg.AgentModel, br.Notify)
+	assistant.SetStore(boot.Registry)
 	br.AttachAgent(assistant)
-	go func() { _ = assistant.Start(ctx) }()
+	go func() {
+		debug.Info("main", "assistant start requested")
+		if err := assistant.Start(ctx); err != nil {
+			debug.Error("main", "assistant start error: %v", err)
+		}
+	}()
 
 	ui.SetControl(token, func(controlCtx context.Context, payload map[string]any) error {
-		if action, ok := payload["action"].(string); ok && action == "select" {
+		action, _ := payload["action"].(string)
+		debug.Info("control", "request action=%s", action)
+		if action == "select" {
 			accountID, _ := payload["account_id"].(string)
 			mailbox, _ := payload["mailbox"].(string)
 			if accountID != "" && mailbox != "" {
+				debug.Info("control", "select account=%s mailbox=%s", accountID, mailbox)
 				if _, err := mgr.Select(controlCtx, accountID, mailbox); err != nil {
+					debug.Error("control", "select failed account=%s mailbox=%s err=%v", accountID, mailbox, err)
 					return err
 				}
 			}
@@ -123,14 +143,14 @@ func main() {
 
 	var once sync.Once
 	win.OnReady(func(w *nativeview.Window) {
-		debug.Log("main", "OnReady fired")
+		debug.Info("main", "window ready")
 		once.Do(func() {
 			page := "index.html"
 			if debug.Enabled() {
 				page += "?debug=1"
 			}
 			url := ui.URL(page)
-			debug.Log("main", "loading %s", url)
+			debug.Info("main", "loading ui url=%s", url)
 			w.LoadURL(url)
 		})
 	})
@@ -138,7 +158,7 @@ func main() {
 		br.Handle(event, payload)
 	})
 	win.OnClose(func(_ *nativeview.Window) {
-		debug.Log("main", "window closing")
+		debug.Info("main", "window closing; shutting down")
 		cancel()
 		emitter.Close()
 		assistant.Close()
@@ -150,12 +170,17 @@ func main() {
 	})
 
 	if cfg.PollSeconds > 0 {
+		debug.Info("main", "polling enabled interval=%ds", cfg.PollSeconds)
 		go poll(ctx, br, cfg.PollSeconds)
+	} else {
+		debug.Info("main", "polling disabled")
 	}
 
+	debug.Info("main", "showing window")
 	win.Show()
 	nativeApp.Run()
 
+	debug.Info("main", "event loop exited; cleanup")
 	cancel()
 	emitter.Close()
 	assistant.Close()
@@ -163,6 +188,7 @@ func main() {
 	_ = ui.Close()
 	_ = mgr.Close()
 	_ = boot.Close()
+	debug.Info("main", "shutdown complete")
 }
 
 func poll(ctx context.Context, br *bridge.Bridge, seconds int) {
@@ -171,15 +197,17 @@ func poll(ctx context.Context, br *bridge.Bridge, seconds int) {
 	for {
 		select {
 		case <-ctx.Done():
+			debug.Info("poll", "stopped")
 			return
 		case <-ticker.C:
-			debug.Log("main", "poll tick")
+			debug.Info("poll", "tick; triggering refresh")
 			br.Refresh()
 		}
 	}
 }
 
 func die(err error) {
+	debug.Error("main", "fatal: %v", err)
 	fmt.Fprintln(os.Stderr, err)
 	os.Exit(1)
 }

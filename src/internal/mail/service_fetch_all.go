@@ -9,7 +9,10 @@ import (
 	"merhabmail/internal/store"
 )
 
-const fetchHeaderBatchSize = 100
+const (
+	fetchHeaderBatchSize = 100
+	fetchBodyBatchSize   = 8
+)
 
 func (s *Service) FetchAll(ctx context.Context, progress func(done, total int, phase string)) error {
 	if err := ctx.Err(); err != nil {
@@ -59,6 +62,16 @@ func (s *Service) FetchAll(ctx context.Context, progress func(done, total int, p
 	if err != nil {
 		return err
 	}
+	var uidNext uint32 = 1
+	for _, uid := range uids {
+		if uid >= uidNext {
+			uidNext = uid + 1
+		}
+	}
+	s.mu.Lock()
+	s.syncUIDCount = len(uids)
+	s.syncUIDNext = uidNext
+	s.mu.Unlock()
 	cached, err := s.store.Cached(ctx, mailbox, uidValidity)
 	if err != nil {
 		return err
@@ -71,6 +84,9 @@ func (s *Service) FetchAll(ctx context.Context, progress func(done, total int, p
 	var lastErr error
 	report(0, total, "headers")
 	for start := 0; start < len(uids); start += fetchHeaderBatchSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		end := start + fetchHeaderBatchSize
 		if end > len(uids) {
 			end = len(uids)
@@ -148,43 +164,41 @@ func (s *Service) FetchAll(ctx context.Context, progress func(done, total int, p
 		}
 	}
 	report(0, len(visible), "bodies")
-	for index, uid := range visible {
+	pending := make([]uint32, 0, len(visible))
+	for _, uid := range visible {
+		m := cachedByUID[uid]
+		if m.HasBody && m.AttachmentsCaptured {
+			continue
+		}
+		pending = append(pending, uid)
+	}
+	done := len(visible) - len(pending)
+	report(done, len(visible), "bodies")
+	for start := 0; start < len(pending); start += fetchBodyBatchSize {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		m := cachedByUID[uid]
-		if m.HasBody && m.AttachmentsCaptured {
-			report(index+1, len(visible), "bodies")
-			continue
+		end := start + fetchBodyBatchSize
+		if end > len(pending) {
+			end = len(pending)
 		}
-		raw, bodyErr := source.BodyFull(ctx, uid)
+		batch := pending[start:end]
+		bodies, bodyErr := source.Bodies(ctx, batch)
 		if bodyErr != nil {
 			lastErr = bodyErr
-			report(index+1, len(visible), "bodies")
-			continue
-		}
-		text, markup, renderErr := imapclient.Render(raw)
-		if renderErr != nil {
-			text = imapclient.Clean(string(raw))
-			markup = imapclient.PlainHTML(text)
-		}
-		attachments, parseErr := imapclient.ParseAttachments(raw)
-		hasAttachments := m.HasAttachments
-		captured := false
-		if parseErr == nil {
-			if err := s.storeAttachments(ctx, mailbox, uidValidity, uid, attachments); err != nil {
-				lastErr = err
-			} else {
-				hasAttachments = len(attachments) > 0
-				captured = true
-			}
 		} else {
-			lastErr = parseErr
+			for _, uid := range batch {
+				raw, ok := bodies[uid]
+				if !ok {
+					continue
+				}
+				if err := s.storeFetchedBody(ctx, mailbox, uidValidity, uid, raw, cachedByUID[uid]); err != nil {
+					lastErr = err
+				}
+			}
 		}
-		if err := s.store.SetRenderedWithAttachments(ctx, mailbox, uidValidity, uid, text, markup, hasAttachments, captured); err != nil {
-			lastErr = err
-		}
-		report(index+1, len(visible), "bodies")
+		done += len(batch)
+		report(done, len(visible), "bodies")
 	}
 	s.mu.Lock()
 	if total > s.limit {
@@ -196,4 +210,25 @@ func (s *Service) FetchAll(ctx context.Context, progress func(done, total int, p
 	}
 	report(len(visible), len(visible), "complete")
 	return lastErr
+}
+
+func (s *Service) storeFetchedBody(ctx context.Context, mailbox string, uidValidity, uid uint32, raw []byte, m store.CachedMessage) error {
+	text, markup, renderErr := imapclient.Render(raw)
+	if renderErr != nil {
+		text = imapclient.Clean(string(raw))
+		markup = imapclient.PlainHTML(text)
+	}
+	attachments, parseErr := imapclient.ParseAttachments(raw)
+	hasAttachments := m.HasAttachments
+	captured := false
+	if parseErr == nil {
+		if err := s.storeAttachments(ctx, mailbox, uidValidity, uid, attachments); err != nil {
+			return err
+		}
+		hasAttachments = len(attachments) > 0
+		captured = true
+	} else {
+		return parseErr
+	}
+	return s.store.SetRenderedWithAttachments(ctx, mailbox, uidValidity, uid, text, markup, hasAttachments, captured)
 }

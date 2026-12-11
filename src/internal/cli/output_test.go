@@ -44,7 +44,21 @@ func TestRunnerStatus(t *testing.T) {
 	t.Setenv(config.EnvPassword, "")
 	t.Setenv("MERHAB_MAIL_PASSWORD", "")
 	_ = os.Unsetenv("MERHAB_MAIL_PASSWORD")
-	cfg := &config.Config{User: "u@example.test", Dir: t.TempDir()}
+	cfg := &config.Config{
+		Host:         config.DefaultHost,
+		Port:         config.DefaultPort,
+		User:         "u@example.test",
+		Mailbox:      config.DefaultMailbox,
+		Security:     config.SecurityTLS,
+		SMTPHost:     config.DefaultHost,
+		SMTPPort:     config.DefaultSMTPPort,
+		SMTPSecurity: config.SecurityStartTLS,
+		SMTPUser:     "u@example.test",
+		Limit:        config.DefaultLimit,
+		PreviewBytes: config.DefaultPreview,
+		PollSeconds:  config.DefaultPoll,
+		Dir:          t.TempDir(),
+	}
 	var out bytes.Buffer
 	var errOut bytes.Buffer
 	r := New(cfg, &out, &errOut)

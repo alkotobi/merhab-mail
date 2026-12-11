@@ -76,6 +76,55 @@ func (s *Store) Cached(ctx context.Context, mailbox string, uidValidity uint32) 
 	return out, rows.Err()
 }
 
+func (s *Store) CachedWindow(ctx context.Context, mailbox string, uidValidity uint32, limit int) ([]CachedMessage, error) {
+	if limit < 1 {
+		limit = 1
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT from_addr, from_name, domain, to_addr, subject, date, flags, seen,
+  preview, has_body, has_attachments, attachments_captured, hidden, uid FROM messages WHERE mailbox = ? AND uidvalidity = ?
+  ORDER BY date DESC, uid DESC LIMIT ?`, mailbox, uidValidity, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]CachedMessage, 0, limit)
+	for rows.Next() {
+		var m CachedMessage
+		var date int64
+		var flags string
+		var seen, hasBody, hasAttachments, captured, hidden int
+		m.Mailbox = mailbox
+		m.UIDValidity = uidValidity
+		if err := rows.Scan(&m.From, &m.FromName, &m.Domain, &m.To, &m.Subject, &date, &flags,
+			&seen, &m.Preview, &hasBody, &hasAttachments, &captured, &hidden, &m.UID); err != nil {
+			return nil, err
+		}
+		m.Date = time.Unix(date, 0)
+		m.Seen = seen != 0
+		m.HasBody = hasBody != 0
+		m.HasAttachments = hasAttachments != 0
+		m.AttachmentsCaptured = captured != 0
+		m.Hidden = hidden != 0
+		if err := json.Unmarshal([]byte(flags), &m.Flags); err != nil {
+			m.Flags = nil
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CachedCount(ctx context.Context, mailbox string, uidValidity uint32) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE mailbox = ? AND uidvalidity = ?`, mailbox, uidValidity).Scan(&count)
+	return count, err
+}
+
+func (s *Store) CachedVisibleCount(ctx context.Context, mailbox string, uidValidity uint32) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE mailbox = ? AND uidvalidity = ? AND hidden = 0`, mailbox, uidValidity).Scan(&count)
+	return count, err
+}
+
 func (s *Store) CachedUIDs(ctx context.Context, mailbox string, uidValidity uint32) ([]uint32, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT uid FROM messages WHERE mailbox = ? AND uidvalidity = ?`, mailbox, uidValidity)
 	if err != nil {

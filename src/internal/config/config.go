@@ -272,3 +272,8 @@ func (c *Config) CentralDBPath() string {
 func (c *Config) AccountDBDir() string {
 	return filepath.Join(c.Dir, "accounts")
 }
+
+// ToolsDir is where user-created custom tool scripts live.
+func (c *Config) ToolsDir() string {
+	return filepath.Join(c.Dir, "tools")
+}

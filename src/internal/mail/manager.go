@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"merhabmail/internal/config"
+	"merhabmail/internal/debug"
 	"merhabmail/internal/filter"
 	"merhabmail/internal/imapclient"
 	"merhabmail/internal/registry"
@@ -19,9 +20,8 @@ import (
 )
 
 const (
-	syncTimeout   = 5 * time.Minute
-	closeWait     = 2 * time.Second
-	syncQueueSize = 256
+	syncTimeout = 5 * time.Minute
+	closeWait   = 2 * time.Second
 )
 
 type FolderKey struct {
@@ -40,6 +40,9 @@ type FolderStatus struct {
 	Loading      bool     `json:"loading"`
 	Error        string   `json:"error"`
 	LastSyncedAt int64    `json:"last_synced_at"`
+	RemoteCount  int      `json:"remote_count"`
+	FetchedCount int      `json:"fetched_count"`
+	Complete     bool     `json:"complete"`
 	Stats        Stats    `json:"stats"`
 }
 
@@ -54,21 +57,21 @@ type Manager struct {
 	limit        int
 	previewBytes int
 
-	mu          sync.RWMutex
-	accounts    []registry.Account
-	accountByID map[string]registry.Account
-	accountErrs map[string]string
-	stores      map[string]*store.Store
-	folders     map[FolderKey]registry.Folder
-	runtimes    map[FolderKey]*runtime
-	selected    FolderKey
-	notifier    func(event string, props any)
-	queued      map[FolderKey]bool
-	closed      bool
+	mu           sync.RWMutex
+	accounts     []registry.Account
+	accountByID  map[string]registry.Account
+	accountErrs  map[string]string
+	accountLocks map[string]*sync.Mutex
+	connLimits   map[string]*connLimitState
+	stores       map[string]*store.Store
+	sources      map[string]imapclient.Source
+	folders      map[FolderKey]registry.Folder
+	runtimes     map[FolderKey]*runtime
+	selected     FolderKey
+	notifier     func(event string, props any)
+	closed       bool
 
-	queue     chan FolderKey
-	wg        sync.WaitGroup
-	workers   sync.Once
+	sched     *scheduler
 	closeOnce sync.Once
 }
 
@@ -85,6 +88,8 @@ type runtime struct {
 	loading      bool
 	lastError    string
 	lastSyncedAt int64
+	failures     int
+	retryAt      time.Time
 }
 
 func NewManager(ctx context.Context, reg *registry.DB, blacklist *filter.List, factory SourceFactory, limit, previewBytes int) *Manager {
@@ -101,7 +106,7 @@ func NewManager(ctx context.Context, reg *registry.DB, blacklist *filter.List, f
 	if previewBytes < 0 {
 		previewBytes = 0
 	}
-	return &Manager{
+	m := &Manager{
 		ctx:          ctx,
 		cancel:       cancel,
 		reg:          reg,
@@ -111,12 +116,15 @@ func NewManager(ctx context.Context, reg *registry.DB, blacklist *filter.List, f
 		previewBytes: previewBytes,
 		accountByID:  make(map[string]registry.Account),
 		accountErrs:  make(map[string]string),
+		accountLocks: make(map[string]*sync.Mutex),
+		connLimits:   make(map[string]*connLimitState),
 		stores:       make(map[string]*store.Store),
+		sources:      make(map[string]imapclient.Source),
 		folders:      make(map[FolderKey]registry.Folder),
 		runtimes:     make(map[FolderKey]*runtime),
-		queued:       make(map[FolderKey]bool),
-		queue:        make(chan FolderKey, syncQueueSize),
 	}
+	m.sched = newScheduler(m)
+	return m
 }
 
 func (m *Manager) SetNotifier(fn func(event string, props any)) {
@@ -139,6 +147,7 @@ func (m *Manager) Load(ctx context.Context) error {
 		return fmt.Errorf("source factory is nil")
 	}
 	ctx = m.effective(ctx)
+	debug.Info("mail", "manager load start")
 
 	m.mu.Lock()
 	if m.closed {
@@ -152,33 +161,9 @@ func (m *Manager) Load(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list accounts: %w", err)
 	}
-	stores := make(map[string]*store.Store, len(accounts))
-	accountByID := make(map[string]registry.Account, len(accounts))
+	debug.Info("mail", "manager load accounts=%d", len(accounts))
 	accountErrs := make(map[string]string)
-	runtimes := make(map[FolderKey]*runtime)
-	committed := false
-	defer func() {
-		if committed {
-			return
-		}
-		for _, rt := range runtimes {
-			if rt.source != nil {
-				_ = rt.source.Close()
-			}
-		}
-		for _, st := range stores {
-			_ = st.Close()
-		}
-	}()
-
 	for _, account := range accounts {
-		accountByID[account.ID] = account
-		st, err := store.Open(account.DBPath)
-		if err != nil {
-			accountErrs[account.ID] = fmt.Sprintf("open account database: %v", err)
-			continue
-		}
-		stores[account.ID] = st
 		boxes, err := m.discover(ctx, account)
 		if err != nil {
 			accountErrs[account.ID] = fmt.Sprintf("discover folders: %v", err)
@@ -196,77 +181,21 @@ func (m *Manager) Load(ctx context.Context) error {
 			accountErrs[account.ID] = fmt.Sprintf("deactivate folders: %v", err)
 		}
 	}
-
-	allFolders, err := m.reg.ListFolders(ctx, "", false)
-	if err != nil {
-		return fmt.Errorf("list folders: %w", err)
-	}
-	folderMap := make(map[FolderKey]registry.Folder, len(allFolders))
-	for _, folder := range allFolders {
-		folderMap[FolderKey{AccountID: folder.AccountID, Mailbox: folder.Name}] = folder
-	}
-	syncFolders, err := m.reg.ListFolders(ctx, "", true)
-	if err != nil {
-		return fmt.Errorf("list sync folders: %w", err)
-	}
-	for _, folder := range syncFolders {
-		account, ok := accountByID[folder.AccountID]
-		if !ok {
-			continue
-		}
-		rt := &runtime{
-			key:          FolderKey{AccountID: folder.AccountID, Mailbox: folder.Name},
-			account:      account,
-			folder:       folder,
-			lastSyncedAt: folder.LastSyncedAt,
-			lastError:    folder.LastError,
-		}
-		if msg, found := accountErrs[account.ID]; found {
-			rt.err = msg
-		}
-		if st := stores[account.ID]; st != nil && rt.err == "" {
-			src, err := m.factory(ctx, account, folder.Name)
-			if err != nil {
-				rt.err = fmt.Sprintf("open folder: %v", err)
-			} else {
-				rt.source = src
-				limit := account.Limit
-				if limit < 1 {
-					limit = m.limit
-				}
-				preview := account.PreviewBytes
-				if preview <= 0 {
-					preview = m.previewBytes
-				}
-				rt.service = New(src, st, m.blacklist, limit, preview)
-			}
-		}
-		runtimes[rt.key] = rt
-	}
-
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return fmt.Errorf("manager is closed")
-	}
-	m.accounts = accounts
-	m.accountByID = accountByID
-	m.accountErrs = accountErrs
-	m.stores = stores
-	m.folders = folderMap
-	m.runtimes = runtimes
-	m.selected = initialSelection(accounts, folderMap)
-	m.mu.Unlock()
-	committed = true
-	return nil
+	return m.loadFromRegistry(ctx, accounts, accountErrs, false)
 }
 
 func (m *Manager) discover(ctx context.Context, account registry.Account) ([]registry.MailboxInfo, error) {
-	src, err := m.factory(ctx, account, account.DefaultMailbox)
+	lock := m.accountLock(account.ID)
+	lock.Lock()
+	defer lock.Unlock()
+	mailbox := account.DefaultMailbox
+	if mailbox == "" {
+		mailbox = "INBOX"
+	}
+	src, err := m.acquireSource(ctx, account, mailbox)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = src.Close() }()
 	boxes, err := src.Mailboxes(ctx)
 	if err != nil {
 		return nil, err
@@ -334,8 +263,11 @@ func (m *Manager) Status() Status {
 	}
 	out.DBPath = account.DBPath
 	out.AccountDBPath = account.DBPath
-	if account.KeyringAccount != "" {
-		ready, _ := secret.Exists(account.KeyringAccount)
+	switch account.AuthType {
+	case registry.AuthOAuth2:
+		out.PasswordReady = secret.RefreshTokenExists(account.ID)
+	default:
+		ready, _ := secret.PasswordExists(account.ID, account.KeyringAccount)
 		out.PasswordReady = ready
 	}
 	return out
@@ -345,7 +277,14 @@ func (m *Manager) Accounts(ctx context.Context) ([]registry.Account, error) {
 	if m == nil || m.reg == nil {
 		return nil, fmt.Errorf("registry is nil")
 	}
-	return m.reg.ListAccounts(m.effective(ctx), true)
+	return m.reg.ListAccounts(m.effective(ctx), false)
+}
+
+func (m *Manager) Registry() *registry.DB {
+	if m == nil {
+		return nil
+	}
+	return m.reg
 }
 
 func (m *Manager) Folders(ctx context.Context) ([]FolderStatus, error) {
@@ -393,11 +332,21 @@ func (m *Manager) List(ctx context.Context, key FolderKey) ([]Message, error) {
 }
 
 func (m *Manager) Search(ctx context.Context, key FolderKey, query string) ([]Message, error) {
+	return m.SearchMessages(ctx, key, SearchQuery{Text: query})
+}
+
+func (m *Manager) SearchMessages(ctx context.Context, key FolderKey, q SearchQuery) ([]Message, error) {
 	rt, err := m.runtimeFor(key)
 	if err != nil {
 		return nil, err
 	}
-	return rt.service.Search(m.effective(ctx), query)
+	lock := m.accountLock(rt.key.AccountID)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := m.ensureSource(m.effective(ctx), rt); err != nil {
+		return nil, m.failRuntime(rt, err)
+	}
+	return rt.service.SearchMessages(m.effective(ctx), q)
 }
 
 func (m *Manager) Show(ctx context.Context, key FolderKey, uid uint32) (Detail, error) {
@@ -405,6 +354,9 @@ func (m *Manager) Show(ctx context.Context, key FolderKey, uid uint32) (Detail, 
 	if err != nil {
 		return Detail{}, err
 	}
+	lock := m.accountLock(rt.key.AccountID)
+	lock.Lock()
+	defer lock.Unlock()
 	if err := m.ensureSource(m.effective(ctx), rt); err != nil {
 		return Detail{}, m.failRuntime(rt, err)
 	}
@@ -416,6 +368,9 @@ func (m *Manager) MarkUnread(ctx context.Context, key FolderKey, uid uint32) err
 	if err != nil {
 		return err
 	}
+	lock := m.accountLock(rt.key.AccountID)
+	lock.Lock()
+	defer lock.Unlock()
 	if err := m.ensureSource(m.effective(ctx), rt); err != nil {
 		return m.failRuntime(rt, err)
 	}
@@ -427,6 +382,9 @@ func (m *Manager) Archive(ctx context.Context, key FolderKey, uid uint32) error 
 	if err != nil {
 		return err
 	}
+	lock := m.accountLock(rt.key.AccountID)
+	lock.Lock()
+	defer lock.Unlock()
 	if err := m.ensureSource(m.effective(ctx), rt); err != nil {
 		return m.failRuntime(rt, err)
 	}
@@ -447,6 +405,9 @@ func (m *Manager) Move(ctx context.Context, key FolderKey, uid uint32, target st
 			return fmt.Errorf("target folder %q is not selectable", target)
 		}
 	}
+	lock := m.accountLock(rt.key.AccountID)
+	lock.Lock()
+	defer lock.Unlock()
 	if err := m.ensureSource(m.effective(ctx), rt); err != nil {
 		return m.failRuntime(rt, err)
 	}
@@ -458,6 +419,9 @@ func (m *Manager) Delete(ctx context.Context, key FolderKey, uid uint32) error {
 	if err != nil {
 		return err
 	}
+	lock := m.accountLock(rt.key.AccountID)
+	lock.Lock()
+	defer lock.Unlock()
 	if err := m.ensureSource(m.effective(ctx), rt); err != nil {
 		return m.failRuntime(rt, err)
 	}
@@ -478,6 +442,9 @@ func (m *Manager) More(ctx context.Context, key FolderKey, count int) ([]Message
 	if err != nil {
 		return nil, err
 	}
+	lock := m.accountLock(rt.key.AccountID)
+	lock.Lock()
+	defer lock.Unlock()
 	if err := m.ensureSource(m.effective(ctx), rt); err != nil {
 		return nil, m.failRuntime(rt, err)
 	}
@@ -485,12 +452,60 @@ func (m *Manager) More(ctx context.Context, key FolderKey, count int) ([]Message
 }
 
 func (m *Manager) Refresh(ctx context.Context, key FolderKey) ([]Message, error) {
+	return m.refresh(ctx, key)
+}
+
+// RefreshInteractive refreshes a folder at the top of the sync queue. If a
+// background or previous interactive sync is running, it is stopped and
+// re-queued before this request runs.
+func (m *Manager) RefreshInteractive(ctx context.Context, key FolderKey) error {
+	if m == nil || m.sched == nil {
+		_, err := m.Refresh(ctx, key)
+		return err
+	}
+	resolved, err := m.Resolve(key)
+	if err != nil {
+		return err
+	}
+	return m.sched.submitInteractive(ctx, resolved, func(opCtx context.Context) error {
+		_, err := m.refresh(opCtx, resolved)
+		return err
+	})
+}
+
+// PrioritizeRefresh gives a folder top sync priority without waiting.
+func (m *Manager) PrioritizeRefresh(key FolderKey) error {
+	if m == nil || m.sched == nil {
+		return fmt.Errorf("nil manager")
+	}
+	resolved, err := m.Resolve(key)
+	if err != nil {
+		return err
+	}
+	m.mu.RLock()
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed {
+		return fmt.Errorf("manager is closed")
+	}
+	return m.sched.submitInteractiveNoWait(resolved)
+}
+
+func (m *Manager) refresh(ctx context.Context, key FolderKey) ([]Message, error) {
 	rt, err := m.runtimeFor(key)
 	if err != nil {
 		return nil, err
 	}
 	ctx = m.effective(ctx)
 	key = rt.key
+	lock := m.accountLock(key.AccountID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	if delay := m.connectionLimitRemaining(key.AccountID); delay > 0 {
+		m.scheduleRetryAfter(rt, delay)
+		return nil, fmt.Errorf("%w: account %s retry in %s", errConnectionCooldown, key.AccountID, delay.Round(time.Second))
+	}
 
 	rt.mu.Lock()
 	previousSync := rt.lastSyncedAt
@@ -507,10 +522,22 @@ func (m *Manager) Refresh(ctx context.Context, key FolderKey) ([]Message, error)
 	m.emitFolderStatus(rt)
 
 	if err := m.ensureSource(ctx, rt); err != nil {
+		if ctx.Err() != nil {
+			return nil, m.preemptRuntime(rt)
+		}
 		return nil, m.failRuntime(rt, err)
 	}
 	messages, refreshErr := rt.service.Refresh(ctx)
+	if refreshErr != nil && ctx.Err() != nil {
+		return nil, m.preemptRuntime(rt)
+	}
+	if refreshErr == nil {
+		m.noteSyncSuccess(rt)
+	} else if ctx.Err() == nil {
+		m.handleSyncFailure(rt, refreshErr)
+	}
 	state := m.refreshState(ctx, rt, previousSync)
+	state.FetchedCount = rt.service.Stats().Fetched
 	state.LastSyncedAt = previousSync
 	if refreshErr == nil {
 		state.LastSyncedAt = time.Now().Unix()
@@ -528,6 +555,13 @@ func (m *Manager) Refresh(ctx context.Context, key FolderKey) ([]Message, error)
 	rt.loading = false
 	rt.lastSyncedAt = state.LastSyncedAt
 	rt.lastError = state.LastError
+	rt.folder.UIDValidity = state.UIDValidity
+	rt.folder.UIDCount = state.UIDCount
+	rt.folder.UIDNext = state.UIDNext
+	rt.folder.HighestModSeq = state.HighestModSeq
+	rt.folder.FetchedCount = state.FetchedCount
+	rt.folder.LastSyncedAt = state.LastSyncedAt
+	rt.folder.LastFullSyncAt = state.LastFullSyncAt
 	rt.mu.Unlock()
 	m.emitFolderStatus(rt)
 	if refreshErr == nil {
@@ -549,25 +583,6 @@ func (m *Manager) Refresh(ctx context.Context, key FolderKey) ([]Message, error)
 		"stats":      rt.service.Stats(),
 	})
 	return messages, nil
-}
-
-func (m *Manager) refreshState(ctx context.Context, rt *runtime, fallbackSyncedAt int64) registry.FolderSyncState {
-	state := registry.FolderSyncState{
-		UIDValidity:  rt.folder.UIDValidity,
-		UIDCount:     rt.folder.UIDCount,
-		LastSyncedAt: fallbackSyncedAt,
-		LastError:    "",
-	}
-	if rt.source == nil {
-		return state
-	}
-	if validity, err := rt.source.UIDValidity(ctx); err == nil {
-		state.UIDValidity = validity
-	}
-	if uids, err := rt.source.UIDs(ctx); err == nil {
-		state.UIDCount = len(uids)
-	}
-	return state
 }
 
 func (m *Manager) Blacklist(ctx context.Context) ([]filter.Entry, error) {
@@ -666,20 +681,26 @@ func (m *Manager) EnqueueSync(key FolderKey) error {
 	if err != nil {
 		return err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
+	m.mu.RLock()
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed {
 		return fmt.Errorf("manager is closed")
 	}
-	if m.queued[resolved] {
-		return nil
-	}
-	select {
-	case m.queue <- resolved:
-		m.queued[resolved] = true
-		return nil
+	return m.sched.submitBackground(resolved)
+}
+
+func folderSyncPriority(name string) int {
+	n := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case n == "inbox":
+		return 0
+	case n == "sent" || n == "[gmail]/sent mail" || strings.Contains(n, "sent"):
+		return 1
+	case n == "trash" || n == "[gmail]/trash" || strings.Contains(n, "trash") || strings.Contains(n, "bin") || strings.Contains(n, "المهـملات"):
+		return 2
 	default:
-		return fmt.Errorf("sync queue is full")
+		return 3
 	}
 }
 
@@ -691,22 +712,21 @@ func (m *Manager) EnqueueAll() error {
 	if err != nil {
 		return err
 	}
-	m.mu.RLock()
-	selected := m.selected
-	m.mu.RUnlock()
 	keys := make([]FolderKey, 0, len(folders))
-	foundSelected := false
 	for _, folder := range folders {
-		key := FolderKey{AccountID: folder.AccountID, Mailbox: folder.Name}
-		if key == selected {
-			foundSelected = true
-			continue
+		keys = append(keys, FolderKey{AccountID: folder.AccountID, Mailbox: folder.Name})
+	}
+	sort.SliceStable(keys, func(i, j int) bool {
+		pi, pj := folderSyncPriority(keys[i].Mailbox), folderSyncPriority(keys[j].Mailbox)
+		if pi != pj {
+			return pi < pj
 		}
-		keys = append(keys, key)
-	}
-	if foundSelected {
-		keys = append([]FolderKey{selected}, keys...)
-	}
+		if keys[i].AccountID != keys[j].AccountID {
+			return keys[i].AccountID < keys[j].AccountID
+		}
+		return keys[i].Mailbox < keys[j].Mailbox
+	})
+	debug.Info("mail", "enqueue all folders=%d", len(keys))
 	var firstErr error
 	for _, key := range keys {
 		if err := m.EnqueueSync(key); err != nil && firstErr == nil {
@@ -723,42 +743,47 @@ func (m *Manager) StartSyncWorkers(count int) {
 	if count < 1 {
 		count = 1
 	}
-	m.workers.Do(func() {
-		m.mu.Lock()
-		closed := m.closed
-		m.mu.Unlock()
-		if closed {
-			return
-		}
-		for i := 0; i < count; i++ {
-			m.wg.Add(1)
-			go m.syncWorker()
-		}
-	})
+	if count > 3 {
+		count = 3
+	}
+	m.mu.RLock()
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed {
+		return
+	}
+	debug.Info("mail", "starting sync scheduler (requested workers=%d)", count)
+	m.sched.start(count)
 }
 
-func (m *Manager) syncWorker() {
-	defer m.wg.Done()
-	for {
-		select {
-		case key := <-m.queue:
-			m.mu.Lock()
-			delete(m.queued, key)
-			closed := m.closed
-			m.mu.Unlock()
-			if closed {
-				return
-			}
-			ctx, cancel := context.WithTimeout(m.ctx, syncTimeout)
-			_, err := m.Refresh(ctx, key)
-			cancel()
-			if err != nil {
-				continue
-			}
-		case <-m.ctx.Done():
-			return
-		}
+func (m *Manager) Reload(ctx context.Context) error {
+	if m == nil {
+		return fmt.Errorf("nil manager")
 	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return fmt.Errorf("manager is closed")
+	}
+	m.cancel()
+	m.mu.Unlock()
+	_ = m.Close()
+	// re-init
+	m.mu.Lock()
+	m.ctx, m.cancel = context.WithCancel(context.Background())
+	m.closed = false
+	m.closeOnce = sync.Once{}
+	m.mu.Unlock()
+	m.sched.stop()
+	m.sched.reset()
+	if err := m.Load(ctx); err != nil {
+		return err
+	}
+	m.StartSyncWorkers(3)
+	if err := m.EnqueueAll(); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) Close() error {
@@ -772,25 +797,21 @@ func (m *Manager) Close() error {
 		m.notifier = nil
 		m.mu.Unlock()
 		m.cancel()
-		done := make(chan struct{})
-		go func() {
-			m.wg.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(closeWait):
+		if m.sched != nil {
+			stopped := make(chan struct{})
+			go func() {
+				m.sched.stop()
+				close(stopped)
+			}()
+			select {
+			case <-stopped:
+			case <-time.After(closeWait):
+			}
 		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		for _, rt := range m.runtimes {
-			if rt != nil && rt.source != nil {
-				closeErr = errors.Join(closeErr, rt.source.Close())
-				rt.source = nil
-			}
-		}
-		for _, st := range m.stores {
-			closeErr = errors.Join(closeErr, st.Close())
+		for _, src := range m.sources {
+			closeErr = errors.Join(closeErr, src.Close())
 		}
 		m.closeResourcesLocked()
 	})
@@ -798,11 +819,24 @@ func (m *Manager) Close() error {
 }
 
 func (m *Manager) closeResourcesLocked() {
-	for _, rt := range m.runtimes {
-		if rt != nil && rt.source != nil {
-			_ = rt.source.Close()
-			rt.source = nil
+	for _, src := range m.sources {
+		if src != nil {
+			_ = src.Close()
 		}
+	}
+	m.sources = make(map[string]imapclient.Source)
+	for _, rt := range m.runtimes {
+		if rt == nil {
+			continue
+		}
+		rt.mu.Lock()
+		if rt.source != nil {
+			rt.source = nil
+			if rt.service != nil {
+				rt.service.SetSource(nil)
+			}
+		}
+		rt.mu.Unlock()
 	}
 	for _, st := range m.stores {
 		_ = st.Close()
@@ -814,9 +848,6 @@ func (m *Manager) closeResourcesLocked() {
 	m.folders = make(map[FolderKey]registry.Folder)
 	m.runtimes = make(map[FolderKey]*runtime)
 	m.selected = FolderKey{}
-	for key := range m.queued {
-		delete(m.queued, key)
-	}
 }
 
 func (m *Manager) runtimeFor(key FolderKey) (*runtime, error) {
@@ -855,6 +886,8 @@ func (m *Manager) folderStatus(folder registry.Folder, selected FolderKey) Folde
 		Selected:     key == selected,
 		SyncEnabled:  folder.SyncEnabled,
 		LastSyncedAt: folder.LastSyncedAt,
+		RemoteCount:  folder.UIDCount,
+		FetchedCount: folder.FetchedCount,
 		Error:        folder.LastError,
 	}
 	m.mu.RLock()
@@ -883,7 +916,14 @@ func (m *Manager) folderStatus(folder registry.Folder, selected FolderKey) Folde
 	}
 	if service != nil {
 		status.Stats = service.Stats()
+		if status.Stats.Total > 0 {
+			status.RemoteCount = status.Stats.Total
+		}
+		if status.Stats.Fetched > 0 || status.RemoteCount == 0 {
+			status.FetchedCount = status.Stats.Fetched
+		}
 	}
+	status.Complete = status.LastSyncedAt > 0 && status.Error == "" && status.FetchedCount >= status.RemoteCount
 	return status
 }
 
@@ -892,25 +932,6 @@ func (m *Manager) emitFolderStatus(rt *runtime) {
 	selected := m.selected
 	m.mu.RUnlock()
 	m.notify("mail.folder.status", m.folderStatus(rt.folder, selected))
-}
-
-func (m *Manager) notifyMailChanged(key FolderKey) {
-	if key.AccountID == "" || key.Mailbox == "" {
-		return
-	}
-	stats := Stats{}
-	m.mu.RLock()
-	rt := m.runtimes[key]
-	m.mu.RUnlock()
-	if rt != nil && rt.service != nil {
-		stats = rt.service.Stats()
-	}
-	m.notify("mail.changed", map[string]any{
-		"account_id": key.AccountID,
-		"mailbox":    key.Mailbox,
-		"count":      stats.Important,
-		"stats":      stats,
-	})
 }
 
 func (m *Manager) notify(event string, props any) {
@@ -933,6 +954,20 @@ func (m *Manager) effective(ctx context.Context) context.Context {
 		return m.ctx
 	}
 	return context.Background()
+}
+
+func (m *Manager) accountLock(accountID string) *sync.Mutex {
+	m.mu.Lock()
+	if m.accountLocks == nil {
+		m.accountLocks = make(map[string]*sync.Mutex)
+	}
+	lock := m.accountLocks[accountID]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		m.accountLocks[accountID] = lock
+	}
+	m.mu.Unlock()
+	return lock
 }
 
 func initialSelection(accounts []registry.Account, folders map[FolderKey]registry.Folder) FolderKey {
@@ -960,24 +995,4 @@ func initialSelection(accounts []registry.Account, folders map[FolderKey]registr
 		return FolderKey{AccountID: first.ID, Mailbox: names[0]}
 	}
 	return FolderKey{AccountID: first.ID, Mailbox: first.DefaultMailbox}
-}
-
-func configDirFromDB(path string) string {
-	if path == "" {
-		return ""
-	}
-	dir := filepath.Dir(path)
-	if filepath.Base(dir) == "accounts" {
-		return filepath.Dir(dir)
-	}
-	return dir
-}
-
-func serviceReady(s *Service) bool {
-	if s == nil {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.ready
 }

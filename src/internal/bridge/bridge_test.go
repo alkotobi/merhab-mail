@@ -25,8 +25,32 @@ func (f *fakeSender) Send(event, payload string) {
 type fakeSource struct{}
 
 func (fakeSource) Mailbox() string                             { return "INBOX" }
+func (fakeSource) SelectMailbox(context.Context, string) error { return nil }
+func (fakeSource) SyncStatus(context.Context) (imapclient.SyncStatus, error) {
+	return imapclient.SyncStatus{UIDNext: 2, UIDValidity: 1, NumMessages: 1}, nil
+}
+func (fakeSource) HeadersSince(context.Context, uint32) ([]imapclient.Header, error) {
+	return fakeSource{}.Headers(context.Background(), []uint32{1})
+}
+func (fakeSource) FlagsChangedSince(context.Context, uint64) (map[uint32][]string, error) {
+	return fakeSource{}.Flags(context.Background(), []uint32{1})
+}
+func (fakeSource) Bodies(ctx context.Context, uids []uint32) (map[uint32][]byte, error) {
+	out := make(map[uint32][]byte, len(uids))
+	for _, uid := range uids {
+		body, err := fakeSource{}.BodyFull(ctx, uid)
+		if err != nil {
+			return nil, err
+		}
+		out[uid] = body
+	}
+	return out, nil
+}
 func (fakeSource) UIDValidity(context.Context) (uint32, error) { return 1, nil }
 func (fakeSource) UIDs(context.Context) ([]uint32, error)      { return []uint32{1}, nil }
+func (fakeSource) SearchUIDs(context.Context, imapclient.SearchQuery) ([]uint32, error) {
+	return []uint32{1}, nil
+}
 func (fakeSource) List(ctx context.Context, limit int) ([]imapclient.Header, error) {
 	uids, err := fakeSource{}.UIDs(ctx)
 	if err != nil {

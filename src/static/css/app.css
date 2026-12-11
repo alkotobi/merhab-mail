@@ -281,8 +281,23 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
 .mailbox-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mailbox-special { margin-left: auto; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; }
 .account-group + .account-group { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
-.account-label { padding: 3px 10px 5px; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
+.account-label { display: flex; align-items: center; gap: 6px; width: 100%; padding: 4px 10px 5px; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; text-align: left; cursor: pointer; }
+.account-label:hover { color: var(--text); }
+.account-caret { flex: none; font-size: 10px; transition: transform 0.15s ease; }
+.account-group.collapsed .account-caret { transform: rotate(-90deg); }
+.account-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-count { margin-left: auto; color: var(--muted); font-size: 10px; font-weight: 600; letter-spacing: 0; }
 .account-group ul { list-style: none; margin: 0; padding: 0; }
+.folder-item { display: block; }
+.folder-row { display: flex; align-items: center; gap: 2px; }
+.folder-row .mailbox { flex: 1; min-width: 0; }
+.folder-details-toggle { flex: none; width: 22px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 10px; line-height: 1; cursor: pointer; }
+.folder-details-toggle:hover { background: var(--panel-2); color: var(--text); }
+.folder-detail { margin: 2px 10px 6px 24px; padding: 7px 9px; border-left: 2px solid var(--line); background: var(--panel-2); border-radius: 0 6px 6px 0; }
+.folder-detail-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 1px 0; font-size: 11px; }
+.folder-detail-label { flex: none; color: var(--muted); }
+.folder-detail-value { min-width: 0; text-align: right; overflow-wrap: anywhere; }
+.folder-detail-value.error { color: #ef4444; }
 .folder-syncing { margin-left: auto; color: var(--accent); font-size: 10px; }
 .folder-error { margin-left: auto; color: #ef4444; font-size: 12px; font-weight: 700; }
 .mailbox.has-error { color: #ef4444; }
@@ -569,6 +584,18 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
 .agent-row textarea { flex: 1; min-height: 38px; max-height: 120px; padding: 9px 10px; resize: vertical; }
 .agent-row button { min-width: 88px; height: 38px; }
 .agent-status { margin-top: 6px; color: var(--muted); font-size: 12px; }
+.agent-card { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.agent-card-title { margin-bottom: 8px; font-size: 12px; font-weight: 650; text-transform: uppercase; color: var(--muted); }
+.agent-question-block { margin-bottom: 12px; }
+.agent-question-block:last-of-type { margin-bottom: 8px; }
+.agent-question-header { margin: 0; font-size: 13px; font-weight: 600; }
+.agent-question-text { margin: 2px 0 8px; font-size: 13px; line-height: 1.45; }
+.agent-options { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.agent-option { display: flex; align-items: baseline; gap: 8px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; cursor: pointer; }
+.agent-option small { margin-left: auto; color: var(--muted); font-size: 11px; }
+.agent-free { width: 100%; padding: 7px 9px; font-size: 13px; }
+.agent-card-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+.agent-permission-detail { margin: 0 0 8px; padding: 8px; max-height: 120px; overflow: auto; border-radius: 8px; background: var(--panel-2); font-size: 12px; white-space: pre-wrap; }
 
 @media (max-width: 1100px) {
   .layout { grid-template-columns: 240px 1fr; }
@@ -580,6 +607,18 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
   .layout.compact .detail-panel { grid-column: auto; }
 }
 
+.accounts-modal { width: min(520px, 100%); }
+.accounts-actions-row { display: flex; justify-content: flex-end; margin: 8px 0 12px; }
+.accounts-list { max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin-bottom: 12px; }
+.account-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.account-row:last-child { border-bottom: 0; }
+.account-info { min-width: 0; }
+.account-title { font-weight: 600; }
+.account-sub { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.accounts-form { border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-bottom: 12px; background: var(--panel-2); }
+.accounts-form h4 { margin: 0 0 10px; font-size: 14px; }
+
 @media (max-width: 760px) {
   body { overflow: auto; }
   .topbar { height: auto; padding: 12px; flex-wrap: wrap; }
@@ -590,3 +629,15 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
   .bulk-actions { margin-left: 0; }
   .detail-panel { grid-column: auto; }
 }
+
+.tools-modal { width: min(560px, 100%); }
+.tools-list { max-height: 320px; overflow: auto; margin: 8px 0 12px; }
+.tools-list > .compose-note { margin: 0; }
+.tool-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.tool-row:last-child { border-bottom: 0; }
+.tool-main { min-width: 0; }
+.tool-main strong { font-size: 14px; }
+.tool-description { margin: 2px 0 4px; color: var(--muted); font-size: 13px; }
+.tool-path { display: block; color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.tool-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }

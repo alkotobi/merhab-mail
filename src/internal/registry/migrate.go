@@ -17,7 +17,57 @@ var migrations = []migration{
 	{version: 1, name: "initial", sql: schemaV1},
 	{version: 2, name: "smtp", sql: schemaV2},
 	{version: 3, name: "contacts", sql: schemaV3},
+	{version: 4, name: "oauth", sql: schemaV4},
+	{version: 5, name: "folder_fetched_count", sql: schemaV5},
+	{version: 6, name: "memory_tools", sql: schemaV6},
+	{version: 7, name: "folder_sync_cursors", sql: schemaV7},
 }
+
+const schemaV7 = `
+ALTER TABLE folders ADD COLUMN uid_next INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE folders ADD COLUMN highest_mod_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE folders ADD COLUMN last_full_sync_at INTEGER NOT NULL DEFAULT 0;
+`
+
+const schemaV6 = `
+CREATE TABLE IF NOT EXISTS memories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope TEXT NOT NULL DEFAULT 'general',
+  account_id TEXT NOT NULL DEFAULT '',
+  folder TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'preference',
+  topic TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'user_request',
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_scope
+  ON memories (scope, account_id, folder, text);
+
+CREATE INDEX IF NOT EXISTS idx_memories_topic ON memories (topic);
+
+CREATE TABLE IF NOT EXISTS custom_tools (
+  name TEXT PRIMARY KEY,
+  description TEXT NOT NULL DEFAULT '',
+  script_path TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`
+
+const schemaV5 = `
+ALTER TABLE folders ADD COLUMN fetched_count INTEGER NOT NULL DEFAULT 0;
+`
+
+const schemaV4 = `
+ALTER TABLE accounts ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'password';
+ALTER TABLE accounts ADD COLUMN oauth_provider TEXT NOT NULL DEFAULT '';
+ALTER TABLE accounts ADD COLUMN oauth_client_id TEXT NOT NULL DEFAULT '';
+`
 
 const schemaV3 = `
 CREATE TABLE IF NOT EXISTS contacts (

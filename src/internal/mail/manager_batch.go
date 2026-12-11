@@ -6,15 +6,18 @@ import (
 	"strings"
 )
 
-func (m *Manager) batchRuntime(ctx context.Context, key FolderKey) (*runtime, error) {
+func (m *Manager) batchRuntime(ctx context.Context, key FolderKey) (*runtime, func(), error) {
 	rt, err := m.runtimeFor(key)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	lock := m.accountLock(rt.key.AccountID)
+	lock.Lock()
 	if err := m.ensureSource(m.effective(ctx), rt); err != nil {
-		return nil, m.failRuntime(rt, err)
+		lock.Unlock()
+		return nil, nil, m.failRuntime(rt, err)
 	}
-	return rt, nil
+	return rt, lock.Unlock, nil
 }
 
 func (m *Manager) validateMoveTarget(ctx context.Context, accountID, target string) (string, error) {
@@ -35,26 +38,29 @@ func (m *Manager) validateMoveTarget(ctx context.Context, accountID, target stri
 }
 
 func (m *Manager) SetRead(ctx context.Context, key FolderKey, uids []uint32, read bool) error {
-	rt, err := m.batchRuntime(ctx, key)
+	rt, unlock, err := m.batchRuntime(ctx, key)
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	return rt.service.SetRead(m.effective(ctx), uids, read)
 }
 
 func (m *Manager) DeleteMany(ctx context.Context, key FolderKey, uids []uint32) error {
-	rt, err := m.batchRuntime(ctx, key)
+	rt, unlock, err := m.batchRuntime(ctx, key)
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	return rt.service.DeleteMany(m.effective(ctx), uids)
 }
 
 func (m *Manager) ArchiveMany(ctx context.Context, key FolderKey, uids []uint32) error {
-	rt, err := m.batchRuntime(ctx, key)
+	rt, unlock, err := m.batchRuntime(ctx, key)
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	return rt.service.ArchiveMany(m.effective(ctx), uids)
 }
 
@@ -63,9 +69,10 @@ func (m *Manager) MoveMany(ctx context.Context, key FolderKey, uids []uint32, ta
 	if err != nil {
 		return err
 	}
-	rt, err := m.batchRuntime(ctx, key)
+	rt, unlock, err := m.batchRuntime(ctx, key)
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	return rt.service.MoveMany(m.effective(ctx), uids, target)
 }

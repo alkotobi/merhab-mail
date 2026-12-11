@@ -19,6 +19,8 @@
       <button id="mailboxes-toggle" class="ghost" type="button" aria-expanded="false">Folders</button>
       <button id="blacklist-toggle" class="ghost" type="button" aria-expanded="false">Blacklist</button>
       <button id="contacts-toggle" class="ghost" type="button" aria-expanded="false">Contacts</button>
+      <button id="tools-toggle" class="ghost" type="button">Tools</button>
+      <button id="accounts-toggle" class="ghost" type="button">Accounts</button>
       <input id="search" type="search" placeholder="Search important mail" autocomplete="off">
       <button id="compose-new" class="primary" type="button">New email</button>
       <button id="fetch-all" class="ghost" type="button">Fetch all</button>
@@ -136,6 +138,45 @@
       <div class="modal-actions">
         <button id="compose-cancel" class="ghost" type="button">Cancel</button>
         <button id="compose-send" class="primary" type="button">Send</button>
+      </div>
+    </div>
+  </div>
+  <div id="accounts-overlay" class="modal-overlay" hidden>
+    <div class="modal accounts-modal" role="dialog" aria-modal="true" aria-labelledby="accounts-title">
+      <h3 id="accounts-title">Accounts</h3>
+      <div class="accounts-actions-row">
+        <button id="accounts-add-open" class="primary" type="button">Add account</button>
+      </div>
+      <div id="accounts-list" class="accounts-list"></div>
+      <div id="accounts-form" class="accounts-form" hidden>
+        <h4 id="accounts-form-title">Add account</h4>
+        <label class="compose-field">Provider
+          <select id="accounts-provider">
+            <option value="merhab">mail.merhab.com</option>
+            <option value="gmail">Gmail</option>
+          </select>
+        </label>
+        <label class="compose-field" id="accounts-user-label">Username<input id="accounts-user" type="text" autocomplete="off"></label>
+        <label class="compose-field" id="accounts-name-label">Display name (optional)<input id="accounts-name" type="text" autocomplete="off"></label>
+        <label class="compose-field" id="accounts-password-label">Password<input id="accounts-password" type="password" autocomplete="off"></label>
+        <p id="accounts-form-note" class="compose-note"></p>
+        <div class="modal-actions">
+          <button id="accounts-form-cancel" class="ghost" type="button">Cancel</button>
+          <button id="accounts-form-save" class="primary" type="button">Save</button>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button id="accounts-close" class="ghost" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+  <div id="tools-overlay" class="modal-overlay" hidden>
+    <div class="modal tools-modal" role="dialog" aria-modal="true" aria-labelledby="tools-title">
+      <h3 id="tools-title">Custom tools</h3>
+      <p class="compose-note">The agent creates tools on request. You can enable, disable or remove them here.</p>
+      <div id="tools-list" class="tools-list"></div>
+      <div class="modal-actions">
+        <button id="tools-close" class="ghost" type="button">Close</button>
       </div>
     </div>
   </div>

@@ -10,6 +10,12 @@ import (
 	"time"
 )
 
+const (
+	AuthPassword = "password"
+	AuthOAuth2   = "oauth2"
+	OAuthGoogle  = "google"
+)
+
 type Account struct {
 	ID             string `json:"id"`
 	Name           string `json:"name"`
@@ -29,6 +35,9 @@ type Account struct {
 	Enabled        bool   `json:"enabled"`
 	CreatedAt      int64  `json:"created_at"`
 	UpdatedAt      int64  `json:"updated_at"`
+	AuthType       string `json:"auth_type"`
+	OAuthProvider  string `json:"oauth_provider"`
+	OAuthClientID  string `json:"oauth_client_id,omitempty"`
 }
 
 func AccountID(user, host string) string {
@@ -61,7 +70,7 @@ func AccountID(user, host string) string {
 }
 
 func AccountDBPath(dir, id string) string {
-	return filepath.Join(dir, "accounts", id+".db")
+	return filepath.Join(dir, id+".db")
 }
 
 func (r *DB) UpsertAccount(ctx context.Context, a Account) (Account, error) {
@@ -101,14 +110,32 @@ func (r *DB) UpsertAccount(ctx context.Context, a Account) (Account, error) {
 	if a.PreviewBytes < 0 {
 		a.PreviewBytes = 0
 	}
+	a.AuthType = strings.ToLower(strings.TrimSpace(a.AuthType))
+	if a.AuthType == "" {
+		a.AuthType = AuthPassword
+	}
+	if a.AuthType != AuthPassword && a.AuthType != AuthOAuth2 {
+		return Account{}, fmt.Errorf("invalid auth type %q", a.AuthType)
+	}
+	a.OAuthProvider = strings.ToLower(strings.TrimSpace(a.OAuthProvider))
+	if a.AuthType == AuthOAuth2 && a.OAuthProvider == "" {
+		a.OAuthProvider = OAuthGoogle
+	}
+	if a.AuthType == AuthOAuth2 && a.OAuthProvider != OAuthGoogle {
+		return Account{}, fmt.Errorf("unsupported oauth provider %q", a.OAuthProvider)
+	}
+	if a.AuthType != AuthOAuth2 {
+		a.OAuthProvider = ""
+		a.OAuthClientID = ""
+	}
 	ts := time.Now().Unix()
 	if a.CreatedAt == 0 {
 		a.CreatedAt = ts
 	}
 	a.UpdatedAt = ts
 	_, err := r.db.ExecContext(ctx, `
-INSERT INTO accounts (id, name, host, port, user, security, smtp_host, smtp_port, smtp_security, smtp_user, default_mailbox, keyring_account, db_path, limit_count, preview_bytes, enabled, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO accounts (id, name, host, port, user, security, smtp_host, smtp_port, smtp_security, smtp_user, default_mailbox, keyring_account, db_path, limit_count, preview_bytes, enabled, created_at, updated_at, auth_type, oauth_provider, oauth_client_id)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   name = excluded.name,
   host = excluded.host,
@@ -125,9 +152,13 @@ ON CONFLICT(id) DO UPDATE SET
   limit_count = excluded.limit_count,
   preview_bytes = excluded.preview_bytes,
   enabled = excluded.enabled,
-  updated_at = excluded.updated_at`,
+  updated_at = excluded.updated_at,
+  auth_type = excluded.auth_type,
+  oauth_provider = excluded.oauth_provider,
+  oauth_client_id = excluded.oauth_client_id`,
 		a.ID, a.Name, a.Host, a.Port, a.User, a.Security, a.SMTPHost, a.SMTPPort, a.SMTPSecurity, a.SMTPUser,
-		a.DefaultMailbox, a.KeyringAccount, a.DBPath, a.Limit, a.PreviewBytes, boolInt(a.Enabled), a.CreatedAt, a.UpdatedAt)
+		a.DefaultMailbox, a.KeyringAccount, a.DBPath, a.Limit, a.PreviewBytes, boolInt(a.Enabled), a.CreatedAt, a.UpdatedAt,
+		a.AuthType, a.OAuthProvider, a.OAuthClientID)
 	if err != nil {
 		return Account{}, err
 	}
@@ -135,7 +166,7 @@ ON CONFLICT(id) DO UPDATE SET
 }
 
 func (r *DB) ListAccounts(ctx context.Context, enabledOnly bool) ([]Account, error) {
-	query := `SELECT id, name, host, port, user, security, smtp_host, smtp_port, smtp_security, smtp_user, default_mailbox, keyring_account, db_path, limit_count, preview_bytes, enabled, created_at, updated_at FROM accounts`
+	query := `SELECT id, name, host, port, user, security, smtp_host, smtp_port, smtp_security, smtp_user, default_mailbox, keyring_account, db_path, limit_count, preview_bytes, enabled, created_at, updated_at, auth_type, oauth_provider, oauth_client_id FROM accounts`
 	if enabledOnly {
 		query += ` WHERE enabled = 1`
 	}
@@ -157,14 +188,11 @@ func (r *DB) ListAccounts(ctx context.Context, enabledOnly bool) ([]Account, err
 }
 
 func (r *DB) GetAccount(ctx context.Context, id string) (Account, error) {
-	var a Account
-	var enabled int
-	err := r.db.QueryRowContext(ctx, `SELECT id, name, host, port, user, security, smtp_host, smtp_port, smtp_security, smtp_user, default_mailbox, keyring_account, db_path, limit_count, preview_bytes, enabled, created_at, updated_at FROM accounts WHERE id = ?`, id).
-		Scan(&a.ID, &a.Name, &a.Host, &a.Port, &a.User, &a.Security, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.SMTPUser, &a.DefaultMailbox, &a.KeyringAccount, &a.DBPath, &a.Limit, &a.PreviewBytes, &enabled, &a.CreatedAt, &a.UpdatedAt)
+	row := r.db.QueryRowContext(ctx, `SELECT id, name, host, port, user, security, smtp_host, smtp_port, smtp_security, smtp_user, default_mailbox, keyring_account, db_path, limit_count, preview_bytes, enabled, created_at, updated_at, auth_type, oauth_provider, oauth_client_id FROM accounts WHERE id = ?`, id)
+	a, err := scanAccount(row.Scan)
 	if err != nil {
 		return Account{}, err
 	}
-	a.Enabled = enabled != 0
 	return a, nil
 }
 
@@ -178,10 +206,13 @@ type scanner func(dest ...any) error
 func scanAccount(scan scanner) (Account, error) {
 	var a Account
 	var enabled int
-	if err := scan(&a.ID, &a.Name, &a.Host, &a.Port, &a.User, &a.Security, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.SMTPUser, &a.DefaultMailbox, &a.KeyringAccount, &a.DBPath, &a.Limit, &a.PreviewBytes, &enabled, &a.CreatedAt, &a.UpdatedAt); err != nil {
+	if err := scan(&a.ID, &a.Name, &a.Host, &a.Port, &a.User, &a.Security, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.SMTPUser, &a.DefaultMailbox, &a.KeyringAccount, &a.DBPath, &a.Limit, &a.PreviewBytes, &enabled, &a.CreatedAt, &a.UpdatedAt, &a.AuthType, &a.OAuthProvider, &a.OAuthClientID); err != nil {
 		return Account{}, err
 	}
 	a.Enabled = enabled != 0
+	if strings.TrimSpace(a.AuthType) == "" {
+		a.AuthType = AuthPassword
+	}
 	return a, nil
 }
 

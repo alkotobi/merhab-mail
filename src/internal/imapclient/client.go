@@ -1,10 +1,9 @@
 package imapclient
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net"
 	"sort"
@@ -15,14 +14,21 @@ import (
 	imap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/emersion/go-message/charset"
+
+	"merhabmail/internal/debug"
 )
 
+var ErrAuth = errors.New("imap authentication failed")
+
 type Params struct {
-	Address  string
-	User     string
-	Password string
-	Mailbox  string
-	Security string
+	Address     string
+	User        string
+	Password    string
+	Mailbox     string
+	Security    string
+	AuthType    string
+	AccessToken string
+	TokenSource func(context.Context) (string, error)
 }
 
 type Client struct {
@@ -30,6 +36,10 @@ type Client struct {
 	client         *imapclient.Client
 	params         Params
 	uidValidity    uint32
+	uidNext        uint32
+	highestModSeq  uint64
+	numMessages    uint32
+	condStore      bool
 	archiveMailbox string
 	junkMailbox    string
 	sentMailbox    string
@@ -40,8 +50,24 @@ func Dial(ctx context.Context, p Params) (*Client, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if p.Address == "" || p.User == "" || p.Password == "" {
-		return nil, fmt.Errorf("imap address, user and password are required")
+	if p.Address == "" || p.User == "" {
+		return nil, fmt.Errorf("imap address and user are required")
+	}
+	if strings.TrimSpace(p.AuthType) == "" {
+		p.AuthType = "password"
+	}
+	p.AuthType = strings.ToLower(strings.TrimSpace(p.AuthType))
+	switch p.AuthType {
+	case "password":
+		if p.Password == "" {
+			return nil, fmt.Errorf("imap password is required")
+		}
+	case "oauth2":
+		if p.AccessToken == "" && p.TokenSource == nil {
+			return nil, fmt.Errorf("imap oauth access token is required")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported imap auth type %q", p.AuthType)
 	}
 	if p.Mailbox == "" {
 		p.Mailbox = "INBOX"
@@ -49,38 +75,95 @@ func Dial(ctx context.Context, p Params) (*Client, error) {
 	if p.Security == "" {
 		p.Security = "tls"
 	}
+	debug.Info("imap", "dial start user=%s addr=%s mailbox=%s security=%s auth=%s", p.User, p.Address, p.Mailbox, p.Security, p.AuthType)
+	c := &Client{params: p}
+	start := time.Now()
+	if err := c.connect(ctx); err != nil {
+		debug.Error("imap", "dial failed user=%s addr=%s mailbox=%s elapsed=%s err=%v", p.User, p.Address, p.Mailbox, time.Since(start).Round(time.Millisecond), err)
+		return nil, err
+	}
+	debug.Info("imap", "dial ok user=%s addr=%s mailbox=%s uidvalidity=%d elapsed=%s", p.User, p.Address, p.Mailbox, c.uidValidity, time.Since(start).Round(time.Millisecond))
+	return c, nil
+}
+
+func (c *Client) connect(ctx context.Context) error {
 	opts := &imapclient.Options{
 		Dialer:      &netDialer,
 		WordDecoder: &mime.WordDecoder{CharsetReader: charset.Reader},
 	}
-	var c *imapclient.Client
+	var cli *imapclient.Client
 	var err error
-	if p.Security == "starttls" {
-		c, err = imapclient.DialStartTLS(p.Address, opts)
+	debug.Debug("imap", "connect transport addr=%s security=%s", c.params.Address, c.params.Security)
+	if c.params.Security == "starttls" {
+		cli, err = imapclient.DialStartTLS(c.params.Address, opts)
 	} else {
-		c, err = imapclient.DialTLS(p.Address, opts)
+		cli, err = imapclient.DialTLS(c.params.Address, opts)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("connect imap: %w", err)
+		return fmt.Errorf("connect imap: %w", err)
 	}
-	if err := c.WaitGreeting(); err != nil {
-		_ = c.Close()
-		return nil, fmt.Errorf("imap greeting: %w", err)
+	if err := cli.WaitGreeting(); err != nil {
+		_ = cli.Close()
+		return fmt.Errorf("imap greeting: %w", err)
 	}
-	if err := c.Login(p.User, p.Password).Wait(); err != nil {
-		_ = c.Close()
-		return nil, fmt.Errorf("imap login failed")
+	if err := c.login(ctx, cli); err != nil {
+		_ = cli.Close()
+		return err
 	}
-	selected, err := c.Select(p.Mailbox, &imap.SelectOptions{ReadOnly: false}).Wait()
+	debug.Debug("imap", "select mailbox name=%q", c.params.Mailbox)
+	selectOpts := &imap.SelectOptions{ReadOnly: false, CondStore: cli.Caps().Has(imap.CapCondStore)}
+	selected, err := cli.Select(c.params.Mailbox, selectOpts).Wait()
+	if err != nil && selectOpts.CondStore {
+		selectOpts.CondStore = false
+		selected, err = cli.Select(c.params.Mailbox, selectOpts).Wait()
+	}
 	if err != nil {
-		_ = c.Close()
-		return nil, fmt.Errorf("select mailbox %q: %w", p.Mailbox, err)
+		_ = cli.Close()
+		return fmt.Errorf("select mailbox %q: %w", c.params.Mailbox, err)
 	}
 	uidValidity := selected.UIDValidity
 	if uidValidity == 0 {
 		uidValidity = 1
 	}
-	return &Client{client: c, params: p, uidValidity: uidValidity}, nil
+	c.client = cli
+	c.uidValidity = uidValidity
+	c.uidNext = uint32(selected.UIDNext)
+	c.highestModSeq = selected.HighestModSeq
+	c.numMessages = selected.NumMessages
+	c.condStore = cli.Caps().Has(imap.CapCondStore)
+	c.closed = false
+	debug.Info("imap", "connected mailbox=%q uidvalidity=%d uidnext=%d", c.params.Mailbox, uidValidity, c.uidNext)
+	return nil
+}
+
+func (c *Client) login(ctx context.Context, cli *imapclient.Client) error {
+	switch strings.ToLower(strings.TrimSpace(c.params.AuthType)) {
+	case "oauth2":
+		debug.Info("imap", "auth start mode=oauth2 user=%s", c.params.User)
+		token := c.params.AccessToken
+		if c.params.TokenSource != nil {
+			t, err := c.params.TokenSource(ctx)
+			if err != nil {
+				debug.Error("imap", "oauth token source failed user=%s err=%v", c.params.User, err)
+				return err
+			}
+			token = t
+		}
+		if err := cli.Authenticate(newXOAUTH2Client(c.params.User, token)); err != nil {
+			debug.Error("imap", "auth failed mode=oauth2 user=%s err=%v", c.params.User, err)
+			return fmt.Errorf("%w: %w", ErrAuth, err)
+		}
+		debug.Info("imap", "auth ok mode=oauth2 user=%s", c.params.User)
+		return nil
+	default:
+		debug.Info("imap", "auth start mode=password user=%s", c.params.User)
+		if err := cli.Login(c.params.User, c.params.Password).Wait(); err != nil {
+			debug.Error("imap", "auth failed mode=password user=%s err=%v", c.params.User, err)
+			return fmt.Errorf("%w: %w", ErrAuth, err)
+		}
+		debug.Info("imap", "auth ok mode=password user=%s", c.params.User)
+		return nil
+	}
 }
 
 var netDialer = net.Dialer{Timeout: 30 * time.Second}
@@ -172,6 +255,10 @@ func (c *Client) UIDValidity(ctx context.Context) (uint32, error) {
 }
 
 func (c *Client) UIDs(ctx context.Context) ([]uint32, error) {
+	return c.SearchUIDs(ctx, SearchQuery{})
+}
+
+func (c *Client) SearchUIDs(ctx context.Context, q SearchQuery) ([]uint32, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -180,8 +267,35 @@ func (c *Client) UIDs(ctx context.Context) ([]uint32, error) {
 	if err := c.ensureSelected(ctx); err != nil {
 		return nil, err
 	}
-	data, err := c.client.UIDSearch(&imap.SearchCriteria{}, nil).Wait()
+	debug.Info("imap", "search start mailbox=%q from_set=%t to_set=%t cc_set=%t subject_set=%t body_set=%t text_set=%t since_set=%t before_set=%t", c.params.Mailbox, strings.TrimSpace(q.From) != "", strings.TrimSpace(q.To) != "", strings.TrimSpace(q.CC) != "", strings.TrimSpace(q.Subject) != "", strings.TrimSpace(q.Body) != "", strings.TrimSpace(q.Text) != "", !q.Since.IsZero(), !q.Before.IsZero())
+	crit := &imap.SearchCriteria{}
+	if strings.TrimSpace(q.From) != "" {
+		crit.Header = append(crit.Header, imap.SearchCriteriaHeaderField{Key: "From", Value: q.From})
+	}
+	if strings.TrimSpace(q.To) != "" {
+		crit.Header = append(crit.Header, imap.SearchCriteriaHeaderField{Key: "To", Value: q.To})
+	}
+	if strings.TrimSpace(q.CC) != "" {
+		crit.Header = append(crit.Header, imap.SearchCriteriaHeaderField{Key: "Cc", Value: q.CC})
+	}
+	if strings.TrimSpace(q.Subject) != "" {
+		crit.Header = append(crit.Header, imap.SearchCriteriaHeaderField{Key: "Subject", Value: q.Subject})
+	}
+	if strings.TrimSpace(q.Body) != "" {
+		crit.Body = append(crit.Body, q.Body)
+	}
+	if strings.TrimSpace(q.Text) != "" {
+		crit.Text = append(crit.Text, q.Text)
+	}
+	if !q.Since.IsZero() {
+		crit.Since = q.Since
+	}
+	if !q.Before.IsZero() {
+		crit.Before = q.Before
+	}
+	data, err := c.client.UIDSearch(crit, nil).Wait()
 	if err != nil {
+		debug.Error("imap", "search failed mailbox=%q err=%v", c.params.Mailbox, err)
 		return nil, fmt.Errorf("imap search: %w", err)
 	}
 	uidSet := data.AllUIDs()
@@ -190,6 +304,7 @@ func (c *Client) UIDs(ctx context.Context) ([]uint32, error) {
 	for _, uid := range uidSet {
 		uids = append(uids, uint32(uid))
 	}
+	debug.Info("imap", "search done mailbox=%q matches=%d", c.params.Mailbox, len(uids))
 	return uids, nil
 }
 
@@ -264,10 +379,13 @@ func toIMAPUIDs(uids []uint32) []imap.UID {
 }
 
 func (c *Client) fetchHeaders(ctx context.Context, uids []imap.UID) ([]Header, error) {
+	return c.fetchHeadersSet(ctx, imap.UIDSetNum(uids...))
+}
+
+func (c *Client) fetchHeadersSet(ctx context.Context, set imap.NumSet) ([]Header, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	set := imap.UIDSetNum(uids...)
 	cmd := c.client.Fetch(set, &imap.FetchOptions{
 		UID:          true,
 		Flags:        true,
@@ -376,64 +494,6 @@ func (c *Client) fetchPreviewStructure(ctx context.Context, set imap.NumSet) (im
 		}
 	}
 	return nil, nil
-}
-
-type previewSelection struct {
-	path      []int
-	charset   string
-	mediaType string
-}
-
-func selectPreviewPart(bs imap.BodyStructure) previewSelection {
-	var plain, html previewSelection
-	if bs == nil {
-		return previewSelection{}
-	}
-	bs.Walk(func(path []int, part imap.BodyStructure) bool {
-		single, ok := part.(*imap.BodyStructureSinglePart)
-		if !ok {
-			return true
-		}
-		mediaType := strings.ToLower(single.Type + "/" + single.Subtype)
-		if mediaType != "text/plain" && mediaType != "text/html" {
-			return true
-		}
-		if d := single.Disposition(); d != nil && strings.EqualFold(d.Value, "attachment") {
-			return true
-		}
-		selection := previewSelection{
-			path:      append([]int(nil), path...),
-			charset:   single.Params["charset"],
-			mediaType: mediaType,
-		}
-		if mediaType == "text/plain" && plain.path == nil {
-			plain = selection
-		}
-		if mediaType == "text/html" && html.path == nil {
-			html = selection
-		}
-		return true
-	})
-	if plain.path != nil {
-		return plain
-	}
-	return html
-}
-
-func decodeCharset(raw []byte, charsetName string) []byte {
-	charsetName = strings.TrimSpace(charsetName)
-	if charsetName == "" || strings.EqualFold(charsetName, "utf-8") || strings.EqualFold(charsetName, "utf8") {
-		return raw
-	}
-	r, err := charset.Reader(charsetName, bytes.NewReader(raw))
-	if err != nil {
-		return raw
-	}
-	out, err := io.ReadAll(r)
-	if err != nil {
-		return raw
-	}
-	return out
 }
 
 func (c *Client) Body(ctx context.Context, uid uint32) ([]byte, error) {
@@ -865,14 +925,9 @@ func (c *Client) reconnectLocked(ctx context.Context) error {
 		_ = c.client.Close()
 		c.client = nil
 	}
-	fresh, err := Dial(ctx, c.params)
-	if err != nil {
+	if err := c.connect(ctx); err != nil {
 		return fmt.Errorf("reconnect imap: %w", err)
 	}
-	c.client = fresh.client
-	c.uidValidity = fresh.uidValidity
-	fresh.client = nil
-	fresh.closed = true
 	return nil
 }
 
@@ -886,10 +941,31 @@ func (c *Client) ensureSelected(ctx context.Context) error {
 	if c.client.State() == imap.ConnStateSelected {
 		return nil
 	}
-	if _, err := c.client.Select(c.params.Mailbox, &imap.SelectOptions{ReadOnly: false}).Wait(); err != nil {
+	opts := &imap.SelectOptions{ReadOnly: false, CondStore: c.client.Caps().Has(imap.CapCondStore)}
+	selected, err := c.client.Select(c.params.Mailbox, opts).Wait()
+	if err != nil && opts.CondStore {
+		opts.CondStore = false
+		selected, err = c.client.Select(c.params.Mailbox, opts).Wait()
+	}
+	if err != nil {
 		return fmt.Errorf("select mailbox: %w", err)
 	}
+	c.applySelectData(selected)
 	return nil
+}
+
+func (c *Client) applySelectData(selected *imap.SelectData) {
+	if selected == nil {
+		return
+	}
+	if selected.UIDValidity == 0 {
+		c.uidValidity = 1
+	} else {
+		c.uidValidity = selected.UIDValidity
+	}
+	c.uidNext = uint32(selected.UIDNext)
+	c.highestModSeq = selected.HighestModSeq
+	c.numMessages = selected.NumMessages
 }
 
 func (c *Client) Close() error {

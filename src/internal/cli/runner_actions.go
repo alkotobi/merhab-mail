@@ -155,7 +155,13 @@ func (r *Runner) runAction(ctx context.Context, cmd string, opts options, args [
 			}
 			return Envelope{OK: true, Data: folder}
 		case "refresh":
-			messages, err := mgr.Refresh(ctx, key)
+			var messages []mail.Message
+			var err error
+			if opts.remote {
+				messages, err = mgr.RemoteList(ctx, key)
+			} else {
+				messages, err = mgr.Refresh(ctx, key)
+			}
 			if err != nil {
 				return errorEnvelope("imap", err)
 			}

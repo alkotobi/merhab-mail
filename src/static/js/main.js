@@ -4,8 +4,11 @@ import { getState, subscribe, update } from "./store.js";
 import { renderList } from "./ui/list.js";
 import { renderBulkToolbar } from "./ui/bulk.js";
 import { renderDetail } from "./ui/detail.js";
+import { renderMailboxes } from "./ui/mailboxes.js";
+import { renderAccountsList } from "./ui/accounts.js";
 import { renderFetchProgress } from "./ui/progress.js";
 import { setupAgent } from "./ui/agent.js";
+import { setupTools } from "./ui/tools.js";
 import { renderBlacklist, setupBlacklistForm } from "./ui/blacklist.js";
 import { matchesEntry } from "./util/blacklist.js";
 import { escapeHTML } from "./util/format.js";
@@ -103,86 +106,6 @@ function renderStatus(state) {
 function renderLoading(state) {
   document.getElementById("list-loading").hidden = !(state.loading || state.moreLoading);
   document.getElementById("detail-loading").hidden = !state.detailLoading;
-}
-
-function mailboxSpecial(attributes) {
-  const labels = {
-    "\\Archive": "archive",
-    "\\Sent": "sent",
-    "\\Trash": "trash",
-    "\\Drafts": "drafts",
-    "\\Junk": "junk",
-    "\\Flagged": "flagged",
-    "\\Important": "important",
-  };
-  for (const attr of attributes) {
-    if (labels[attr]) return labels[attr];
-  }
-  return "";
-}
-
-function renderMailboxes(state) {
-  const ul = document.getElementById("mailbox-entries");
-  const folders = state.folders || [];
-  document.getElementById("mailbox-count").textContent = String(folders.length);
-  if (!folders.length) {
-    ul.innerHTML = '<li class="entry muted">No folders available.</li>';
-    return;
-  }
-  const accounts = state.accounts || [];
-  const accountOrder = new Map(accounts.map((account, index) => [account.id, index]));
-  const groups = new Map();
-  for (const folder of folders) {
-    const accountID = folder.account_id || "";
-    if (!groups.has(accountID)) groups.set(accountID, []);
-    groups.get(accountID).push(folder);
-  }
-  const accountIDs = [...groups.keys()].sort((a, b) => {
-    const ai = accountOrder.has(a) ? accountOrder.get(a) : Number.MAX_SAFE_INTEGER;
-    const bi = accountOrder.has(b) ? accountOrder.get(b) : Number.MAX_SAFE_INTEGER;
-    return ai - bi || a.localeCompare(b);
-  });
-  const selection = state.selection || {};
-  ul.innerHTML = accountIDs.map((accountID) => {
-    const account = accounts.find((item) => item.id === accountID);
-    const label = account ? account.name || account.user || account.id : accountID || "account";
-    const items = groups.get(accountID).map((folder) => {
-      const delimiter = folder.delimiter || "/";
-      const depth = Math.max(0, folder.mailbox.split(delimiter).length - 1);
-      const special = mailboxSpecial(folder.attributes || []);
-      const isActive = folder.account_id === selection.account_id && folder.mailbox === selection.mailbox;
-      const classes = ["mailbox", isActive ? "active" : "", folder.error ? "has-error" : ""].filter(Boolean).join(" ");
-      const badge = folder.syncing
-        ? '<span class="folder-syncing">syncing</span>'
-        : folder.error
-          ? `<span class="folder-error" title="${escapeHTML(folder.error)}">!</span>`
-          : "";
-      return `
-        <li>
-          <button class="${classes}" type="button"
-            data-account-id="${escapeHTML(folder.account_id || "")}"
-            data-mailbox="${escapeHTML(folder.mailbox)}" style="padding-left:${10 + depth * 14}px"
-            title="${escapeHTML(folder.mailbox)}">
-            <span class="mailbox-icon">${isActive ? "●" : folder.sync_enabled ? "▫" : "○"}</span>
-            <span class="mailbox-name">${escapeHTML(folder.mailbox)}</span>
-            ${special ? `<span class="mailbox-special">${escapeHTML(special)}</span>` : ""}
-            ${badge}
-          </button>
-        </li>
-      `;
-    }).join("");
-    return `
-      <li class="account-group">
-        <div class="account-label">${escapeHTML(label)}</div>
-        <ul>${items}</ul>
-      </li>
-    `;
-  }).join("");
-  for (const btn of ul.querySelectorAll("button.mailbox")) {
-    btn.addEventListener("click", () => {
-      selectFolder(btn.dataset.accountId, btn.dataset.mailbox);
-    });
-  }
 }
 
 function renderPanelVisibility(state) {
@@ -760,10 +683,11 @@ subscribe((state) => {
   });
   renderFetchProgress(state);
   renderBlacklist(state, notify);
-  renderMailboxes(state);
+  renderMailboxes(state, selectFolder);
   renderStatus(state);
   renderLoading(state);
   renderPanelVisibility(state);
+  renderAccountsList(state, { confirmDialog, notify });
 });
 
 async function boot() {
@@ -780,7 +704,9 @@ async function boot() {
   }
 }
 
-onEvent("app.ready", () => {
+onEvent("app.ready", (props) => {
+  if (props) update({ status: props });
+  api.accounts().then((a) => update({ accounts: a })).catch(() => {});
   boot();
 });
 
@@ -930,6 +856,77 @@ document.getElementById("blacklist-close").addEventListener("click", () => {
   update({ blacklistOpen: false });
 });
 
+document.getElementById("accounts-toggle").addEventListener("click", async () => {
+  const overlay = document.getElementById("accounts-overlay");
+  overlay.hidden = false;
+  try {
+    const accounts = await api.accounts();
+    update({ accounts });
+  } catch (err) {
+    notify(err.message);
+  }
+});
+
+document.getElementById("accounts-close").addEventListener("click", () => {
+  document.getElementById("accounts-overlay").hidden = true;
+  document.getElementById("accounts-form").hidden = true;
+});
+
+function applyAccountsProvider(provider) {
+  const gmail = provider === "gmail";
+  document.getElementById("accounts-user-label").firstChild.textContent = gmail ? "Email" : "Username";
+  document.getElementById("accounts-password-label").firstChild.textContent = gmail ? "App password" : "Password";
+  document.getElementById("accounts-password").placeholder = gmail ? "16-character Google App Password" : "";
+  document.getElementById("accounts-form-note").textContent = gmail
+    ? "Use your Gmail address and an App Password (not your normal password)."
+    : "Use your full mail.merhab.com email address and your normal password. No app password needed.";
+}
+
+document.getElementById("accounts-add-open").addEventListener("click", () => {
+  document.getElementById("accounts-form").hidden = false;
+  document.getElementById("accounts-form-title").textContent = "Add account";
+  document.getElementById("accounts-provider").value = "merhab";
+  document.getElementById("accounts-user").value = "";
+  document.getElementById("accounts-name").value = "";
+  document.getElementById("accounts-password").value = "";
+  applyAccountsProvider("merhab");
+});
+
+document.getElementById("accounts-provider").addEventListener("change", (e) => {
+  applyAccountsProvider(e.target.value);
+});
+
+document.getElementById("accounts-form-cancel").addEventListener("click", () => {
+  document.getElementById("accounts-form").hidden = true;
+});
+
+document.getElementById("accounts-form-save").addEventListener("click", async () => {
+  const provider = document.getElementById("accounts-provider").value;
+  const user = document.getElementById("accounts-user").value.trim();
+  const name = document.getElementById("accounts-name").value.trim();
+  const password = document.getElementById("accounts-password").value;
+  if (!user) {
+    notify(provider === "gmail" ? "Email is required" : "Username is required");
+    return;
+  }
+  if (!password.trim()) {
+    notify(provider === "gmail" ? "App password is required" : "Password is required");
+    return;
+  }
+  try {
+    await api.accountsAdd({ provider, user, password, name });
+    notify("Account added");
+    document.getElementById("accounts-form").hidden = true;
+    document.getElementById("accounts-password").value = "";
+    const accounts = await api.accounts();
+    update({ accounts });
+    const folders = await api.folders();
+    update({ folders: markSelectedFolder(folders, getState().selection || {}) });
+  } catch (err) {
+    notify(err.message);
+  }
+});
+
 document.getElementById("search").addEventListener("input", (event) => {
   window.clearTimeout(searchTimer);
   const value = event.target.value;
@@ -938,5 +935,6 @@ document.getElementById("search").addEventListener("input", (event) => {
 
 setupBlacklistForm(notify, applyBlacklistEntry);
 setupAgent();
+setupTools();
 ready();
 boot();

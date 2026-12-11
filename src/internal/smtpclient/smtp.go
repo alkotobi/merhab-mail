@@ -17,14 +17,19 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"merhabmail/internal/debug"
 )
 
 type Config struct {
-	Address  string
-	Host     string
-	Identity string
-	Password string
-	Security string
+	Address     string
+	Host        string
+	Identity    string
+	Password    string
+	Security    string
+	AuthType    string
+	AccessToken string
+	TokenSource func(context.Context) (string, error)
 }
 
 type Attachment struct {
@@ -66,8 +71,10 @@ func Send(ctx context.Context, cfg Config, msg Message) error {
 	if host == "" {
 		host, _, _ = net.SplitHostPort(cfg.Address)
 	}
+	debug.Info("smtp", "send start addr=%s host=%s security=%s auth=%s from=%s to=%d cc=%d attachments=%d resend=%t", cfg.Address, host, cfg.Security, strings.ToLower(strings.TrimSpace(cfg.AuthType)), addressOf(msg.From), len(msg.To), len(msg.Cc), len(msg.Attachments), msg.Resend)
 	conn, err := dial(ctx, cfg.Address, host, cfg.Security)
 	if err != nil {
+		debug.Error("smtp", "dial failed addr=%s err=%v", cfg.Address, err)
 		return err
 	}
 	defer conn.Close()
@@ -79,19 +86,27 @@ func Send(ctx context.Context, cfg Config, msg Message) error {
 	if !strings.EqualFold(cfg.Security, "tls") {
 		ok, _ := client.Extension("STARTTLS")
 		if ok {
+			debug.Debug("smtp", "starttls enabled host=%s", host)
 			if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
 				return fmt.Errorf("smtp starttls: %w", err)
 			}
 		}
 	}
-	if err := client.Auth(smtp.PlainAuth("", cfg.Identity, cfg.Password, host)); err != nil {
+	auth, err := authFor(ctx, cfg, host)
+	if err != nil {
+		return err
+	}
+	if err := client.Auth(auth); err != nil {
+		debug.Error("smtp", "auth failed host=%s err=%v", host, err)
 		return fmt.Errorf("smtp auth: %w", err)
 	}
 	if err := client.Mail(msg.From); err != nil {
 		return fmt.Errorf("smtp mail from: %w", err)
 	}
-	for _, rcpt := range recipients(msg.To, msg.Cc) {
+	rcpts := recipients(msg.To, msg.Cc)
+	for _, rcpt := range rcpts {
 		if err := client.Rcpt(rcpt); err != nil {
+			debug.Error("smtp", "rcpt failed rcpt=%s err=%v", rcpt, err)
 			return fmt.Errorf("smtp recipient %s: %w", rcpt, err)
 		}
 	}
@@ -112,7 +127,33 @@ func Send(ctx context.Context, cfg Config, msg Message) error {
 		return fmt.Errorf("smtp close data: %w", err)
 	}
 	_ = client.Quit()
+	debug.Info("smtp", "send ok host=%s recipients=%d bytes=%d", host, len(rcpts), len(data))
 	return nil
+}
+
+func authFor(ctx context.Context, cfg Config, host string) (smtp.Auth, error) {
+	switch strings.ToLower(strings.TrimSpace(cfg.AuthType)) {
+	case "", "password":
+		if strings.TrimSpace(cfg.Password) == "" {
+			return nil, fmt.Errorf("smtp password is required")
+		}
+		return smtp.PlainAuth("", cfg.Identity, cfg.Password, host), nil
+	case "oauth2":
+		token := cfg.AccessToken
+		if cfg.TokenSource != nil {
+			t, err := cfg.TokenSource(ctx)
+			if err != nil {
+				return nil, err
+			}
+			token = t
+		}
+		if strings.TrimSpace(token) == "" {
+			return nil, fmt.Errorf("smtp oauth access token is required")
+		}
+		return XOAUTH2Auth(cfg.Identity, token), nil
+	default:
+		return nil, fmt.Errorf("unsupported smtp auth type %q", cfg.AuthType)
+	}
 }
 
 func dial(ctx context.Context, address, host, security string) (net.Conn, error) {

@@ -24,11 +24,17 @@ func (m *Manager) CreateFolder(ctx context.Context, accountID, name string) (Fol
 	if m.factory == nil {
 		return FolderStatus{}, fmt.Errorf("source factory is nil")
 	}
-	src, err := m.factory(ctx, account, account.DefaultMailbox)
+	lock := m.accountLock(account.ID)
+	lock.Lock()
+	defer lock.Unlock()
+	mailbox := account.DefaultMailbox
+	if mailbox == "" {
+		mailbox = "INBOX"
+	}
+	src, err := m.acquireSource(ctx, account, mailbox)
 	if err != nil {
 		return FolderStatus{}, err
 	}
-	defer func() { _ = src.Close() }()
 	if err := src.CreateMailbox(ctx, name); err != nil {
 		return FolderStatus{}, fmt.Errorf("create folder %q: %w", name, err)
 	}

@@ -179,13 +179,19 @@ func (m *Manager) loadFromRegistry(ctx context.Context, accounts []registry.Acco
 }
 
 func (m *Manager) offlineRuntime(account registry.Account, folder registry.Folder, st *store.Store) *runtime {
-	limit := account.Limit
+	limit := m.limit
 	if limit < 1 {
-		limit = m.limit
+		limit = account.Limit
 	}
-	preview := account.PreviewBytes
+	if limit < 1 {
+		limit = 100
+	}
+	preview := m.previewBytes
 	if preview <= 0 {
-		preview = m.previewBytes
+		preview = account.PreviewBytes
+	}
+	if preview < 0 {
+		preview = 0
 	}
 	svc := New(nil, st, m.blacklist, limit, preview)
 	svc.SetIdentity(folder.Name, folder.UIDValidity)
@@ -204,6 +210,9 @@ func (m *Manager) Compose(ctx context.Context, key FolderKey, uid uint32, kind s
 	if err != nil {
 		return Draft{}, err
 	}
+	lock := m.accountLock(rt.key.AccountID)
+	lock.Lock()
+	defer lock.Unlock()
 	if err := m.ensureSource(m.effective(ctx), rt); err != nil {
 		return Draft{}, m.failRuntime(rt, err)
 	}
@@ -260,6 +269,9 @@ func (m *Manager) Send(ctx context.Context, key FolderKey, draft Draft) (SendRes
 		result.Warning = fmt.Sprintf("sent but not saved to Sent: %v", err)
 		return result, nil
 	}
+	lock := m.accountLock(rt.key.AccountID)
+	lock.Lock()
+	defer lock.Unlock()
 	if err := m.ensureSource(m.effective(ctx), rt); err != nil {
 		result.Warning = fmt.Sprintf("sent but not saved to Sent: %v", m.failRuntime(rt, err))
 		return result, nil
@@ -324,81 +336,6 @@ func (m *Manager) Resolve(key FolderKey) (FolderKey, error) {
 	return FolderKey{}, fmt.Errorf("unknown folder %s/%s", key.AccountID, key.Mailbox)
 }
 
-func (m *Manager) ensureSource(ctx context.Context, rt *runtime) error {
-	if m == nil || rt == nil {
-		return fmt.Errorf("folder is unavailable")
-	}
-	if m.factory == nil {
-		return fmt.Errorf("source factory is nil")
-	}
-	rt.mu.Lock()
-	if rt.err != "" {
-		message := rt.err
-		rt.mu.Unlock()
-		return fmt.Errorf("folder %s/%s: %s", rt.key.AccountID, rt.key.Mailbox, message)
-	}
-	cached := rt.source
-	rt.mu.Unlock()
-
-	if cached != nil {
-		alive := cached.Alive()
-		if alive {
-			alive = cached.Ping(ctx) == nil
-		}
-		if alive {
-			return nil
-		}
-		_ = cached.Close()
-		rt.mu.Lock()
-		if rt.source == cached {
-			rt.source = nil
-			if rt.service != nil {
-				rt.service.SetSource(nil)
-			}
-		}
-		rt.mu.Unlock()
-	}
-
-	source, err := m.factory(ctx, rt.account, rt.key.Mailbox)
-	if err != nil {
-		return fmt.Errorf("open folder %s/%s: %w", rt.key.AccountID, rt.key.Mailbox, err)
-	}
-	m.mu.RLock()
-	st := m.stores[rt.account.ID]
-	m.mu.RUnlock()
-	rt.mu.Lock()
-	if rt.source != nil {
-		rt.mu.Unlock()
-		_ = source.Close()
-		return nil
-	}
-	rt.source = source
-	if rt.service == nil && st != nil {
-		limit := rt.account.Limit
-		if limit < 1 {
-			limit = m.limit
-		}
-		preview := rt.account.PreviewBytes
-		if preview <= 0 {
-			preview = m.previewBytes
-		}
-		rt.service = New(source, st, m.blacklist, limit, preview)
-		rt.service.SetIdentity(rt.key.Mailbox, rt.folder.UIDValidity)
-	} else if rt.service != nil {
-		rt.service.SetSource(source)
-	}
-	service := rt.service
-	rt.mu.Unlock()
-	if service == nil {
-		rt.mu.Lock()
-		rt.source = nil
-		rt.mu.Unlock()
-		_ = source.Close()
-		return fmt.Errorf("folder %s/%s account store is unavailable", rt.key.AccountID, rt.key.Mailbox)
-	}
-	return nil
-}
-
 func (m *Manager) failRuntime(rt *runtime, err error) error {
 	var key FolderKey
 	if rt != nil {
@@ -409,6 +346,7 @@ func (m *Manager) failRuntime(rt *runtime, err error) error {
 		rt.lastError = err.Error()
 		rt.mu.Unlock()
 		m.emitFolderStatus(rt)
+		m.handleSyncFailure(rt, err)
 	}
 	m.notify("mail.error", map[string]any{
 		"account_id": key.AccountID,
